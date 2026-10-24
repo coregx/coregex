@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `\b$` matched `"word!"`. The `ReverseAnchored` strategy searches with a
   reverse NFA that drops `\b` and `\B`, so patterns with word boundaries now use
   another strategy, as `ReverseSuffix` and `ReverseInner` already do
+- **Wrong results when a reverse DFA fell back to the NFA**: with a large Unicode
+  class, `\pL$` did not match `"é"` and returned `[0 3]` on `"bé"`. When the
+  reverse DFA gives up (here on its determinization limit), the PikeVM fallback
+  ran the reverse NFA forward over the input. It now runs it over the reversed
+  input and returns the leftmost start, as the DFA does
 
 ### Planned
 - Look-around assertions
