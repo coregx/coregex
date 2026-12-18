@@ -18,6 +18,10 @@ import (
 // This is a zero-allocation alternative to Find() - it returns indices
 // directly instead of creating a Match object.
 func (e *Engine) FindIndices(haystack []byte) (start, end int, found bool) {
+	// Reverse searchers bind leftmost-first boundaries; Longest needs PikeVM.
+	if e.longest && e.isReverseStrategy() {
+		return e.findIndicesNFAAt(haystack, 0)
+	}
 	switch e.strategy {
 	case UseNFA:
 		return e.findIndicesNFA(haystack)
@@ -60,6 +64,11 @@ func (e *Engine) FindIndicesAt(haystack []byte, at int) (start, end int, found b
 	// Early impossibility check: anchored pattern can only match at position 0
 	if at > 0 && e.nfa.IsAlwaysAnchored() {
 		return -1, -1, false
+	}
+
+	// Reverse searchers bind leftmost-first boundaries; Longest needs PikeVM.
+	if e.longest && e.isReverseStrategy() {
+		return e.findIndicesNFAAt(haystack, at)
 	}
 
 	switch e.strategy {
@@ -1117,6 +1126,11 @@ func (e *Engine) findIndicesAtWithState(haystack []byte, at int, state *SearchSt
 	// Early impossibility check: anchored pattern can only match at position 0
 	if at > 0 && e.nfa.IsAlwaysAnchored() {
 		return -1, -1, false
+	}
+
+	// Reverse searchers bind leftmost-first boundaries; Longest needs PikeVM.
+	if e.longest && e.isReverseStrategy() {
+		return e.findIndicesNFAAtWithState(haystack, at, state)
 	}
 
 	switch e.strategy {

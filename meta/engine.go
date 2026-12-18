@@ -258,6 +258,19 @@ func (e *Engine) SetLongest(longest bool) {
 	}
 }
 
+// isReverseStrategy reports whether e.strategy produces match bounds through
+// a reverse search (ReverseSuffix/ReverseInner/ReverseAnchored family). Those
+// searchers pick the leftmost-first boundary and cannot honor Longest, so the
+// dispatchers route Longest to PikeVM.
+func (e *Engine) isReverseStrategy() bool {
+	switch e.strategy {
+	case UseReverseAnchored, UseReverseSuffix, UseReverseSuffixSet,
+		UseReverseInner, UseMultilineReverseSuffix:
+		return true
+	}
+	return false
+}
+
 // pikevmNFA returns the NFA the PikeVM runs on: the sparse-dispatch rune NFA
 // when the pattern has one, otherwise the byte NFA.
 func (e *Engine) pikevmNFA() *nfa.NFA {
