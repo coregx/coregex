@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Requires Go 1.27 or newer (was Go 1.27.1)
 - deps: `golang.org/x/sys` v0.47.0 → v0.51.0
 
 ### Fixed
