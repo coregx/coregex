@@ -2036,9 +2036,20 @@ func (d *DFA) SearchReverseLimited(cache *DFACache, haystack []byte, start, end,
 		return -1
 	}
 
+	// nfaFallback keeps the anti-quadratic contract: when the guard position
+	// minStart is above start, the full-window NFA fallback would rescan a region
+	// the caller already proved dead, so signal Quadratic and let the caller use
+	// its one-shot forward fallback instead.
+	nfaFallback := func() int {
+		if minStart > start {
+			return SearchReverseLimitedQuadratic
+		}
+		return d.nfaFallbackReverse(cache, haystack, start, end)
+	}
+
 	currentState := d.getStartStateForReverse(cache, haystack, end)
 	if currentState == nil {
-		return d.nfaFallbackReverse(cache, haystack, start, end)
+		return nfaFallback()
 	}
 
 	lastMatch := -1
@@ -2071,14 +2082,14 @@ func (d *DFA) SearchReverseLimited(cache *DFACache, haystack []byte, start, end,
 		case InvalidState:
 			currentState = cache.getState(sid)
 			if currentState == nil {
-				return d.nfaFallbackReverse(cache, haystack, start, end)
+				return nfaFallback()
 			}
 			nextState, err := d.determinize(cache, currentState, b)
 			if err != nil {
 				if isCacheCleared(err) {
 					currentState = d.getStartStateForReverse(cache, haystack, at+1)
 					if currentState == nil {
-						return d.nfaFallbackReverse(cache, haystack, start, end)
+						return nfaFallback()
 					}
 					sid = currentState.id
 					ft = cache.flatTrans
@@ -2086,7 +2097,7 @@ func (d *DFA) SearchReverseLimited(cache *DFACache, haystack []byte, start, end,
 					at++ // Will be decremented by for-loop
 					continue
 				}
-				return d.nfaFallbackReverse(cache, haystack, start, end)
+				return nfaFallback()
 			}
 			if nextState == nil {
 				return lastMatch
@@ -2099,7 +2110,7 @@ func (d *DFA) SearchReverseLimited(cache *DFACache, haystack []byte, start, end,
 			return lastMatch
 
 		case QuitState:
-			return d.nfaFallbackReverse(cache, haystack, start, end)
+			return nfaFallback()
 
 		default:
 			sid = nextID
