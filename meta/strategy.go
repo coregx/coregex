@@ -3,6 +3,7 @@ package meta
 import (
 	"errors"
 	"regexp/syntax"
+	"unicode"
 
 	"github.com/coregx/coregex/literal"
 	"github.com/coregx/coregex/nfa"
@@ -14,44 +15,297 @@ import (
 // invalid-UTF-8 guard) and the strategy cannot preserve its semantics.
 var ErrUnsafeReverseLook = errors.New("reverse strategy cannot preserve look assertion")
 
+// lookSafetyInfo summarizes a regexp subtree for the LookInvalidUTF8 reverse
+// analysis. A "token" is an unbounded repetition whose erased invalid-UTF-8
+// branch does not change the matched byte language: .* / .+ (and, for the
+// relaxed variant, * / + of a class covering every non-ASCII rune).
+type lookSafetyInfo struct {
+	unsafe      bool // a construct the reverse NFA cannot reproduce
+	hasToken    bool // contains at least one allowed FFFD-capable token
+	canBeEmpty  bool
+	startsToken bool // some match path begins with an exposed token
+	endsToken   bool // some match path ends with an exposed token
+	foldWide    bool // a FoldCase literal/class can match a non-ASCII rune
+}
+
 // hasUnsafeLookInvalidUTF8 reports whether re contains a construct whose
 // LookInvalidUTF8 fallback changes the language when reverse NFA construction
-// erases the assertion. Universal .* / .+ match every byte sequence without
-// 0x0A with or without the guard (only the per-byte encoding differs), so they
-// are safe; a dot or class/literal that can match U+FFFD anywhere else is not.
+// erases the assertion. Used by strategies that keep the reverse NFA strict
+// (ReverseAnchored, ReverseInner).
 func hasUnsafeLookInvalidUTF8(re *syntax.Regexp) bool {
+	info := analyzeLookInvalidUTF8(re, false)
+	return info.unsafe || (info.hasToken && info.foldWide)
+}
+
+// hasUnsafeLookInvalidUTF8AllowCoveringClass is the relaxed variant for
+// buildReverseDFA and ReverseSuffix. In addition to .* / .+, an unbounded
+// * / + of a character class that covers every rune in [0x80, 0x10FFFF]
+// (excludes only ASCII runes) is allowed: its forward and byte-level
+// languages are identical. Every such token must be separated from other
+// FFFD-capable tokens by a rune-boundary delimiter on every AST path.
+func hasUnsafeLookInvalidUTF8AllowCoveringClass(re *syntax.Regexp) bool {
+	info := analyzeLookInvalidUTF8(re, true)
+	return info.unsafe || (info.hasToken && info.foldWide)
+}
+
+func analyzeLookInvalidUTF8(re *syntax.Regexp, allowCoveringClass bool) lookSafetyInfo {
 	if re == nil {
-		return false
+		return lookSafetyInfo{canBeEmpty: true}
 	}
-	switch re.Op {
-	case syntax.OpStar, syntax.OpPlus:
-		if len(re.Sub) == 1 {
-			op := re.Sub[0].Op
-			if op == syntax.OpAnyChar || op == syntax.OpAnyCharNotNL {
-				return false
-			}
+
+	if canBeEmpty, ok := allowedLookToken(re, allowCoveringClass); ok {
+		return lookSafetyInfo{
+			hasToken:    true,
+			canBeEmpty:  canBeEmpty,
+			startsToken: true,
+			endsToken:   true,
 		}
-		// Non-universal repetition: fall through to inspect the subexpression.
+	}
+
+	switch re.Op {
 	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
-		return true
-	case syntax.OpLiteral:
+		return lookSafetyInfo{unsafe: true}
+
+	case syntax.OpLiteral, syntax.OpCharClass:
+		return analyzeLiteralClassLook(re)
+
+	case syntax.OpCapture:
+		if len(re.Sub) == 0 {
+			return lookSafetyInfo{canBeEmpty: true}
+		}
+		return analyzeLookInvalidUTF8(re.Sub[0], allowCoveringClass)
+
+	case syntax.OpConcat:
+		return analyzeConcatLook(re.Sub, allowCoveringClass)
+
+	case syntax.OpAlternate:
+		return analyzeAlternateLook(re.Sub, allowCoveringClass)
+
+	case syntax.OpStar, syntax.OpPlus:
+		return analyzeRepeatLook(re, allowCoveringClass, re.Op == syntax.OpStar)
+
+	case syntax.OpQuest:
+		info := analyzeLookInvalidUTF8(firstSub(re), allowCoveringClass)
+		info.canBeEmpty = true
+		return info
+
+	case syntax.OpRepeat:
+		info := analyzeLookInvalidUTF8(firstSub(re), allowCoveringClass)
+		if re.Min == 0 {
+			info.canBeEmpty = true
+		}
+		if info.hasToken && (re.Max == -1 || re.Max > 1) && info.endsToken && info.startsToken {
+			info.unsafe = true
+		}
+		return info
+
+	case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine,
+		syntax.OpBeginText, syntax.OpEndText, syntax.OpWordBoundary,
+		syntax.OpNoWordBoundary:
+		return lookSafetyInfo{canBeEmpty: true}
+	}
+
+	// Unknown ops: inspect children conservatively.
+	if len(re.Sub) == 0 {
+		return lookSafetyInfo{}
+	}
+	return analyzeConcatLook(re.Sub, allowCoveringClass)
+}
+
+func analyzeLiteralClassLook(re *syntax.Regexp) lookSafetyInfo {
+	if re.Op == syntax.OpLiteral {
+		info := lookSafetyInfo{canBeEmpty: len(re.Rune) == 0}
 		for _, r := range re.Rune {
 			if r == 0xFFFD {
-				return true
+				info.unsafe = true
 			}
 		}
-		return false
-	case syntax.OpCharClass:
-		for i := 0; i+1 < len(re.Rune); i += 2 {
-			if re.Rune[i] <= 0xFFFD && re.Rune[i+1] >= 0xFFFD {
-				return true
-			}
+		if re.Flags&syntax.FoldCase != 0 && foldRunesOutsideASCII(re.Rune) {
+			info.foldWide = true
 		}
-		return false
+		return info
 	}
-	for _, sub := range re.Sub {
-		if hasUnsafeLookInvalidUTF8(sub) {
+	info := lookSafetyInfo{}
+	if classContainsRune(re.Rune, 0xFFFD) {
+		info.unsafe = true
+	}
+	if re.Flags&syntax.FoldCase != 0 && !classRangesASCIIOnly(re.Rune) {
+		info.foldWide = true
+	}
+	return info
+}
+
+// allowedLookToken recognizes an unbounded repetition whose LookInvalidUTF8
+// erasure preserves the byte language.
+func allowedLookToken(re *syntax.Regexp, allowCoveringClass bool) (canBeEmpty, ok bool) {
+	if re == nil || (re.Op != syntax.OpStar && re.Op != syntax.OpPlus) || len(re.Sub) != 1 {
+		return false, false
+	}
+	sub := unwrapCaptures(re.Sub[0])
+	if sub == nil {
+		return false, false
+	}
+	switch sub.Op {
+	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+		return re.Op == syntax.OpStar, true
+	case syntax.OpCharClass:
+		if allowCoveringClass && classCoversAllNonASCII(sub.Rune) {
+			return re.Op == syntax.OpStar, true
+		}
+	}
+	return false, false
+}
+
+func analyzeConcatLook(subs []*syntax.Regexp, allowCoveringClass bool) lookSafetyInfo {
+	var result lookSafetyInfo
+	result.canBeEmpty = true
+	infos := make([]lookSafetyInfo, len(subs))
+	for i, sub := range subs {
+		infos[i] = analyzeLookInvalidUTF8(sub, allowCoveringClass)
+		info := infos[i]
+		if info.unsafe {
+			result.unsafe = true
+		}
+		if info.hasToken {
+			result.hasToken = true
+		}
+		if info.foldWide {
+			result.foldWide = true
+		}
+		if !info.canBeEmpty {
+			result.canBeEmpty = false
+		}
+	}
+
+	// Adjacency: a token exposed at the end of the prefix and another exposed
+	// at the start of the next consuming child meet on some match path.
+	pending := false
+	for i := range infos {
+		info := infos[i]
+		if pending && info.startsToken {
+			result.unsafe = true
+		}
+		if info.canBeEmpty {
+			pending = pending || info.endsToken
+		} else {
+			pending = info.endsToken
+		}
+	}
+
+	// Exposed tokens at the concat boundaries, skipping nullable children.
+	prefixEmpty := true
+	for i := range infos {
+		if prefixEmpty && infos[i].startsToken {
+			result.startsToken = true
+		}
+		prefixEmpty = prefixEmpty && infos[i].canBeEmpty
+	}
+	suffixEmpty := true
+	for i := len(infos) - 1; i >= 0; i-- {
+		if suffixEmpty && infos[i].endsToken {
+			result.endsToken = true
+		}
+		suffixEmpty = suffixEmpty && infos[i].canBeEmpty
+	}
+	return result
+}
+
+func analyzeAlternateLook(subs []*syntax.Regexp, allowCoveringClass bool) lookSafetyInfo {
+	var result lookSafetyInfo
+	for _, sub := range subs {
+		info := analyzeLookInvalidUTF8(sub, allowCoveringClass)
+		result.unsafe = result.unsafe || info.unsafe
+		result.hasToken = result.hasToken || info.hasToken
+		result.canBeEmpty = result.canBeEmpty || info.canBeEmpty
+		result.startsToken = result.startsToken || info.startsToken
+		result.endsToken = result.endsToken || info.endsToken
+		result.foldWide = result.foldWide || info.foldWide
+	}
+	if len(subs) == 0 {
+		result.canBeEmpty = true
+	}
+	return result
+}
+
+func analyzeRepeatLook(re *syntax.Regexp, allowCoveringClass, star bool) lookSafetyInfo {
+	info := analyzeLookInvalidUTF8(firstSub(re), allowCoveringClass)
+	if star {
+		info.canBeEmpty = true
+	}
+	// Repeating a sub-expression that exposes tokens at both ends can place
+	// two tokens adjacent across the iteration boundary.
+	if info.hasToken && info.endsToken && info.startsToken {
+		info.unsafe = true
+	}
+	return info
+}
+
+func firstSub(re *syntax.Regexp) *syntax.Regexp {
+	if re == nil || len(re.Sub) == 0 {
+		return nil
+	}
+	return re.Sub[0]
+}
+
+func unwrapCaptures(re *syntax.Regexp) *syntax.Regexp {
+	for re != nil && re.Op == syntax.OpCapture && len(re.Sub) == 1 {
+		re = re.Sub[0]
+	}
+	return re
+}
+
+func classContainsRune(ranges []rune, target rune) bool {
+	for i := 0; i+1 < len(ranges); i += 2 {
+		if ranges[i] <= target && ranges[i+1] >= target {
 			return true
+		}
+	}
+	return false
+}
+
+// classCoversAllNonASCII reports whether the class contains every rune in
+// [0x80, 0x10FFFF], i.e. it excludes only ASCII runes.
+func classCoversAllNonASCII(ranges []rune) bool {
+	next := rune(0x80)
+	for i := 0; i+1 < len(ranges); i += 2 {
+		lo, hi := ranges[i], ranges[i+1]
+		if hi < next {
+			continue
+		}
+		if lo > next {
+			return false
+		}
+		if hi >= 0x10FFFF {
+			return true
+		}
+		next = hi + 1
+	}
+	return false
+}
+
+func classRangesASCIIOnly(ranges []rune) bool {
+	for i := 0; i+1 < len(ranges); i += 2 {
+		if ranges[i+1] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// foldRunesOutsideASCII reports whether any rune in runes has a SimpleFold
+// equivalent outside ASCII, so a FoldCase literal could consume a non-ASCII
+// rune (e.g. (?i)k matches Kelvin U+212A).
+func foldRunesOutsideASCII(runes []rune) bool {
+	for _, r := range runes {
+		if r >= 0x80 {
+			return true
+		}
+		f := unicode.SimpleFold(r)
+		for f != r {
+			if f >= 0x80 {
+				return true
+			}
+			f = unicode.SimpleFold(f)
 		}
 	}
 	return false
@@ -1038,9 +1292,10 @@ func selectReverseStrategy(n *nfa.NFA, re *syntax.Regexp, literals *literal.Seq,
 	if hasWordBoundary(re) {
 		return 0
 	}
-	// LookInvalidUTF8 is also erased by reverse NFA construction; only patterns
-	// whose dot/class/literal occurrences are universal .* / .+ are unaffected.
-	unsafeInvalid := hasUnsafeLookInvalidUTF8(re)
+	// LookInvalidUTF8 is also erased by reverse NFA construction; ReverseSuffix
+	// may use byte-complete class repetitions bounded by rune-boundary
+	// delimiters, while ReverseInner keeps the strict prefix check below.
+	unsafeInvalid := hasUnsafeLookInvalidUTF8AllowCoveringClass(re)
 
 	if n.IsAlwaysAnchored() || nfa.IsPatternEndAnchored(re) {
 		return 0 // Anchored patterns use other strategies
@@ -1115,6 +1370,9 @@ func selectReverseStrategy(n *nfa.NFA, re *syntax.Regexp, literals *literal.Seq,
 	// No prefix or suffix - try inner literal (for patterns like `.*keyword.*`)
 	innerInfo := extractor.ExtractInnerForReverseSearch(re)
 	if innerInfo != nil {
+		if innerInfo.Literals.IsPartialCoverage() {
+			return 0
+		}
 		lcp := innerInfo.Literals.LongestCommonPrefix()
 		// Single-character inner literals like "@" can be effective for email patterns
 		// because: (1) Match() is fast with memchr prefilter, (2) Find() uses

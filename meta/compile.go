@@ -196,7 +196,7 @@ func buildReverseDFA(
 	// A reverse start search is exact only when the reverse NFA does not drop an
 	// assertion that constrains the match (word boundaries, the invalid-UTF-8
 	// guard); leave reverseDFA nil so callers take their exact forward/PikeVM paths.
-	if hasWordBoundary(re) || hasUnsafeLookInvalidUTF8(re) {
+	if hasWordBoundary(re) || hasUnsafeLookInvalidUTF8AllowCoveringClass(re) {
 		return result
 	}
 

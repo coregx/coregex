@@ -69,6 +69,36 @@ func TestReverseInnerUniversalPlusRequiresNonEmpty(t *testing.T) {
 	}
 }
 
+// TestReverseCoveringClassRepetitionDifferential checks byte-complete class
+// repetitions (and adjacent universal dots) against stdlib on valid, invalid
+// and multiline inputs.
+func TestReverseCoveringClassRepetitionDifferential(t *testing.T) {
+	patterns := []string{
+		`[^\s]+\.txt`,
+		`/api/[^ "]+`,
+		`POST [^ ]* HTTP`,
+		`password=[^&\s"]+`,
+		`token=[^&\s"]+|api[_-]?key=[^&\s"]+`,
+		`session[_-]?id=[^&\s"]+`,
+		`(?s).+.+$`,
+		`(?s).+[^\s]$`,
+		`[^\s]+[^ ]+$`,
+		`[^\s]{2}\.txt`,
+		`[^é]+\.txt`,
+		`(?i)k[^\s]+`,
+	}
+	inputs := []string{
+		"", "a", "é", "ｽ", "é.txt", "\xbd.txt", "\xef\xbd\xbd.txt",
+		"K", "k", "K", "a b", "a  b", "password=x&y", "password=é",
+		"/api/x", "POST x HTTP", "x\nerror\n", "éinner", "inneré", "\xffinner",
+	}
+	for _, pattern := range patterns {
+		for _, input := range inputs {
+			compareReverseWithStdlib(t, pattern, input)
+		}
+	}
+}
+
 // TestReverseLookInvalidUTF8Differential checks that LookInvalidUTF8 is not
 // lost in reverse paths: valid runes ending in a continuation byte must not be
 // split into a fake U+FFFD, while orphan/truncated bytes must still match a

@@ -12,7 +12,14 @@ func TestReverseLookGuards(t *testing.T) {
 		`�$`,
 		`.$`,
 		`[^a]$`,
-		`[^\s]+\.txt`,
+		`[^\s]{2}\.txt`,
+		`[^\s]\.txt`,
+		`[^é]b$`,
+		`[^é]+\.txt`,
+		`(?s).+.+$`,
+		`[^\s]+[^ ]+$`,
+		`(?s).+[^\s]$`,
+		`(?i)k[^\s]+`,
 		`.*�\.txt`,
 	}
 	for _, p := range notReverse {
@@ -38,6 +45,7 @@ func TestReverseLookGuards(t *testing.T) {
 		{`(?m)^/.*\.php`, UseMultilineReverseSuffix},
 		{`.*error.*`, UseReverseInner},
 		{`.+\.log`, UseReverseSuffix},
+		{`[^\s]+\.txt`, UseReverseSuffix},
 	}
 	for _, tt := range keep {
 		engine, err := Compile(tt.pattern)
@@ -46,6 +54,28 @@ func TestReverseLookGuards(t *testing.T) {
 		}
 		if engine.Strategy() != tt.strategy {
 			t.Errorf("pattern %q: strategy = %v, want %v", tt.pattern, engine.Strategy(), tt.strategy)
+		}
+	}
+
+	// Byte-complete class repetitions bounded by rune-boundary delimiters may
+	// keep the bidirectional UseDFA path (reverseDFA built).
+	dfaKeep := []string{
+		`/api/[^ "]+`,
+		`POST [^ ]* HTTP`,
+		`password=[^&\s"]+`,
+		`token=[^&\s"]+|api[_-]?key=[^&\s"]+`,
+		`session[_-]?id=[^&\s"]+`,
+	}
+	for _, p := range dfaKeep {
+		engine, err := Compile(p)
+		if err != nil {
+			t.Fatalf("Compile(%q): %v", p, err)
+		}
+		if engine.Strategy() != UseDFA {
+			t.Errorf("pattern %q: strategy = %v, want UseDFA", p, engine.Strategy())
+		}
+		if engine.reverseDFA == nil {
+			t.Errorf("pattern %q: reverseDFA is nil for a byte-complete class bounded by ASCII literals", p)
 		}
 	}
 }
