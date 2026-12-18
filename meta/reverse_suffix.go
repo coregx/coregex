@@ -436,6 +436,15 @@ func (s *ReverseSuffixSearcher) IsMatch(haystack []byte) bool {
 		return false
 	}
 
+	if s.matchStartZero {
+		// The start comes from the line, not the reverse NFA; verify with the
+		// forward DFA, which preserves LookInvalidUTF8 semantics.
+		fwdCache := s.fwdCachePool.Get().(*lazy.DFACache)
+		matched := s.forwardDFA.IsMatch(fwdCache, haystack)
+		s.fwdCachePool.Put(fwdCache)
+		return matched
+	}
+
 	// Use prefilter to find suffix candidates
 	start := 0
 	// Anti-quadratic guard: tracks the minimum position the reverse scan should reach.

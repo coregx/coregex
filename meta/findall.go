@@ -228,7 +228,8 @@ func (e *Engine) findAllIndicesLoop(haystack []byte, n int, results [][2]int) []
 	// Saves: 1 prefilter call per candidate + function dispatch overhead.
 	useDFADirect := (e.strategy == UseDFA || e.strategy == UseBoth) &&
 		e.dfa != nil && e.reverseDFA != nil &&
-		state.dfaCache != nil && state.revDFACache != nil
+		state.dfaCache != nil && state.revDFACache != nil &&
+		!e.longest
 
 	for n <= 0 || len(results) < n {
 		var start, end int
@@ -323,7 +324,8 @@ func (e *Engine) Count(haystack []byte, n int) int {
 	// SearchAt has integrated prefilter at start state — no duplicate scan.
 	useDFADirect := (e.strategy == UseDFA || e.strategy == UseBoth) &&
 		e.dfa != nil && e.reverseDFA != nil &&
-		state.dfaCache != nil && state.revDFACache != nil
+		state.dfaCache != nil && state.revDFACache != nil &&
+		!e.longest
 
 	for pos <= len(haystack) {
 		var start, end int

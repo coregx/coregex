@@ -17,6 +17,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the composite searcher scan greedily, so lazy patterns now use another
   strategy there. These lazy patterns are slower than before but still faster
   than stdlib (`\d+?` over 100 KB: ~1.6 ms vs ~6.3 ms for stdlib)
+- **Word boundaries ignored in `$`-anchored patterns**: `word\B$` matched `"word"`
+  and `\b$` matched `"word!"`. The `ReverseAnchored` strategy searches with a
+  reverse NFA that drops `\b` and `\B`, so patterns with word boundaries now use
+  another strategy, as `ReverseSuffix` and `ReverseInner` already do
+  (reported and fixed by [@wleeaf](https://github.com/wleeaf) in
+  [#196](https://github.com/coregx/coregex/pull/196))
+- **Wrong results when a reverse DFA fell back to the NFA**: with a large Unicode
+  class, `\pL$` did not match `"é"` and returned `[0 3]` on `"bé"`. When the
+  reverse DFA gives up (here on its determinization limit), the PikeVM fallback
+  ran the reverse NFA forward over the input. It now runs it over the reversed
+  input and returns the leftmost start, as the DFA does (reported and fixed by
+  [@wleeaf](https://github.com/wleeaf) in
+  [#197](https://github.com/coregx/coregex/pull/197))
+- **Word boundaries and the invalid-UTF-8 guard erased in reverse start
+  searches**: generic `UseDFA`/`UseBoundedBacktracker` built a reverse DFA for
+  `\b`/`\B` patterns (`(?:\bfoo|\bbar).*` on `"xfoo bar"` returned `[1 8]`
+  instead of `[5 8]`), and reverse strategies could split a valid UTF-8 rune
+  (`�$` matched a continuation byte of `"é"`, `..$` matched `"é"`).
+  Patterns with those non-universal assertions now stay on forward strategies;
+  universal `.*`/`.+` dots keep the reverse fast paths, whose `Match` is verified
+  with the forward DFA. Literal extraction no longer treats U+FFFD as its valid
+  3-byte encoding alone
+- **`SearchReverseLimited` bypassed its anti-quadratic guard on NFA fallback**:
+  after a determinization failure the fallback scanned the full `[start,end)`
+  window even when `minStart` was above `start`; it now returns
+  `SearchReverseLimitedQuadratic` so the caller uses its one-shot forward fallback
+- **`FindAll` and `Count` ignored `Regex.Longest` on the direct DFA path**:
+  `a|aa` on `"aa"` after `Longest` returned two `a` matches instead of one `aa`
+- **`ReverseInner` could span newlines with a non-dotall universal `.*`**:
+  `.*error.*` on `"x\nerror\n"` returned `[0 8]` instead of `[2 7]`; the O(1)
+  universal shortcut now applies only to `(?s)` dots
+- **`ReverseInner` universal shortcuts treated `.+` as empty**: `(?s).+inner.+`
+  matched `"innerY"` and `.+inner.*` matched `"inner"`; `FindAll` also returned
+  the whole input for `(?s).*inner.+` on `"Xinner"`. Only dotall `.*` may take
+  the whole-input shortcut, and an empty prefix/suffix no longer satisfies `.+`
+- **Reverse fast paths restored for byte-complete negated classes**: the
+  LookInvalidUTF8 guard also demoted `[^\s]+\.txt` and `UseDFA` patterns such as
+  `password=[^&\s"]+` / `/api/[^ "]+` to per-match PikeVM or `UseBoth`
+  (20-250x slower on log workloads). An unbounded `*`/`+` of a class covering
+  every non-ASCII rune is now allowed in `ReverseSuffix` and bidirectional
+  `UseDFA` when separated from other FFFD-capable tokens by rune-boundary
+  delimiters; adjacent tokens (`(?s).+.+$`, `[^\s]+[^ ]+$`), bounded repeats,
+  non-ASCII exclusions and FoldCase delimiters stay guarded
+- **`ReverseInner` fell back to full-input PikeVM when no inner literal
+  existed**: after removing the non-dotall universal shortcut, `Find`/`FindAll`
+  for `.*error.*` on no-match input scanned the whole input with PikeVM
+  (0.7 ms -> seconds on 6 MB). It now returns no match directly when the inner
+  literal set is complete; partial literal sets still fall back
+- **`ReverseInner` missed matches at the search boundary and picked the wrong
+  greedy prefix candidate**: `.*foo.*` on `"foo\nafoo"` returned only `[4 8]`,
+  `.*(?:x)?foo.*` failed `Match` on `"foo"`, and `.*ERROR[0-9]+` on
+  `"ERROR123 and ERROR456"` split into two matches instead of `[0 21]`.
+  Nullable prefixes (including composite `.*x?`) now match the empty prefix at
+  `pos == at`, and greedy wildcards whose language can overlap inner literals
+  (dot wildcards and classes like `[a-z0-9]+` with inner `a`) prefer the later
+  inner-literal candidate with the same start; disjoint class prefixes such as
+  email/URI keep the first-candidate fast path, universal suffixes still
+  early-return, and a second greedy candidate delegates to PikeVM to keep
+  scaling linear
+- **`Longest` ignored by reverse strategies**: `(?U).*foo.*` after `Longest()`
+  returned `[0 3]` on `"foobar"` instead of `[0 6]`, and `(?m)(?U)^.*\.php`
+  was similarly short. Reverse strategies now route `Longest` searches to the
+  PikeVM, matching stdlib for `Find`, `FindAll`, `Count` and submatches
 
 ### Planned
 - Look-around assertions

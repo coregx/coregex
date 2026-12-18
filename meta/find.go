@@ -52,6 +52,11 @@ func (e *Engine) FindAt(haystack []byte, at int) *Match {
 		return nil
 	}
 
+	// Reverse searchers bind leftmost-first boundaries; Longest needs PikeVM.
+	if e.longest && e.isReverseStrategy() {
+		return e.findNFAAt(haystack, at)
+	}
+
 	// For position 0, use the optimized strategy-specific paths
 	if at == 0 {
 		return e.findAtZero(haystack)

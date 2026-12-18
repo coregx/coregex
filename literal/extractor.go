@@ -5,6 +5,7 @@ package literal
 import (
 	"regexp/syntax"
 	"unicode"
+	"unicode/utf8"
 )
 
 // ExtractorConfig configures literal extraction limits.
@@ -160,6 +161,11 @@ func (e *Extractor) extractPrefixes(re *syntax.Regexp, depth int) *Seq {
 
 	switch re.Op {
 	case syntax.OpLiteral:
+		// U+FFFD matches either its valid 3-byte encoding or one invalid byte
+		// (via LookInvalidUTF8), so it has no single byte literal to prefilter on.
+		if containsRuneError(re.Rune) {
+			return NewSeq()
+		}
 		// Case-insensitive literal: expand all case-folding variants.
 		// "eval" with FoldCase → ["EVAL", "EVAl", "EVaL", ..., "eval"] (2^4 = 16 variants)
 		// The prefilter does case-sensitive byte matching, so we must provide ALL variants.
@@ -376,6 +382,10 @@ func (e *Extractor) extractPrefixesConcat(re *syntax.Regexp, depth int) *Seq {
 func (e *Extractor) concatSubContribution(sub *syntax.Regexp, depth int) *Seq {
 	switch sub.Op {
 	case syntax.OpLiteral:
+		// U+FFFD has no single byte literal; treat like a wildcard and stop.
+		if containsRuneError(sub.Rune) {
+			return nil
+		}
 		// Case-insensitive literal: expand all case-folding variants for cross-product.
 		if sub.Flags&syntax.FoldCase != 0 {
 			return e.expandCaseFoldLiteral(sub.Rune)
@@ -583,6 +593,10 @@ func (e *Extractor) extractSuffixes(re *syntax.Regexp, depth int) *Seq {
 
 	switch re.Op {
 	case syntax.OpLiteral:
+		// U+FFFD has no single byte literal (valid encoding or invalid byte).
+		if containsRuneError(re.Rune) {
+			return NewSeq()
+		}
 		// Case-insensitive literal: expand case-folding variants
 		if re.Flags&syntax.FoldCase != 0 {
 			return e.expandCaseFoldLiteral(re.Rune)
@@ -638,8 +652,9 @@ func (e *Extractor) extractSuffixes(re *syntax.Regexp, depth int) *Seq {
 				continue
 			}
 
-			// Can only extend with literal sub-expressions
-			if sub.Op != syntax.OpLiteral {
+			// Can only extend with literal sub-expressions (U+FFFD excluded:
+			// it has no single byte encoding)
+			if sub.Op != syntax.OpLiteral || containsRuneError(sub.Rune) {
 				// Non-literal encountered: mark all suffixes as incomplete and stop
 				lits := make([]Literal, suffixes.Len())
 				for j := 0; j < suffixes.Len(); j++ {
@@ -749,6 +764,10 @@ func (e *Extractor) extractInner(re *syntax.Regexp, depth int) *Seq {
 
 	switch re.Op {
 	case syntax.OpLiteral:
+		// U+FFFD has no single byte literal (valid encoding or invalid byte).
+		if containsRuneError(re.Rune) {
+			return NewSeq()
+		}
 		// Case-insensitive literal: expand case-folding variants
 		if re.Flags&syntax.FoldCase != 0 {
 			seq := e.expandCaseFoldLiteral(re.Rune)
@@ -779,20 +798,26 @@ func (e *Extractor) extractInner(re *syntax.Regexp, depth int) *Seq {
 		// Union of all alternatives
 		// If ANY alternative has no inner literal requirement, the whole alternation has none
 		var allLits []Literal
+		partial := false
 		for _, sub := range re.Sub {
 			seq := e.extractInner(sub, depth+1)
 			if seq.IsEmpty() {
 				// This branch has no inner literal requirement
 				return NewSeq()
 			}
+			partial = partial || seq.IsPartialCoverage()
 			for i := 0; i < seq.Len(); i++ {
 				allLits = append(allLits, seq.Get(i))
 				if len(allLits) >= e.config.MaxLiterals {
-					return NewSeq(allLits...)
+					result := NewSeq(allLits...)
+					result.partialCoverage = true
+					return result
 				}
 			}
 		}
-		return NewSeq(allLits...)
+		result := NewSeq(allLits...)
+		result.partialCoverage = partial
+		return result
 
 	case syntax.OpCharClass:
 		return e.expandCharClass(re)
@@ -836,7 +861,7 @@ func (e *Extractor) extractInner(re *syntax.Regexp, depth int) *Seq {
 // All returned literals are marked as Complete=true because the expanded set covers
 // all possible case foldings — case-sensitive prefilter matching is correct.
 func (e *Extractor) expandCaseFoldLiteral(runes []rune) *Seq {
-	if len(runes) == 0 {
+	if len(runes) == 0 || containsRuneError(runes) {
 		return NewSeq()
 	}
 
@@ -883,6 +908,7 @@ func (e *Extractor) expandCaseFoldLiteral(runes []rune) *Seq {
 	result.Dedup()
 	if result.Len() > e.config.MaxLiterals {
 		result.literals = result.literals[:e.config.MaxLiterals]
+		result.partialCoverage = true
 	}
 	return result
 }
@@ -965,6 +991,14 @@ func (e *Extractor) expandCharClass(re *syntax.Regexp) *Seq {
 		return NewSeq()
 	}
 
+	// A class containing U+FFFD also matches invalid bytes that have no
+	// single byte literal representation; do not expand it for prefilters.
+	for i := 0; i < len(re.Rune); i += 2 {
+		if re.Rune[i] <= utf8.RuneError && re.Rune[i+1] >= utf8.RuneError {
+			return NewSeq()
+		}
+	}
+
 	// Count how many runes are in the class
 	// re.Rune contains pairs: [lo1, hi1, lo2, hi2, ...]
 	count := 0
@@ -991,7 +1025,9 @@ func (e *Extractor) expandCharClass(re *syntax.Regexp) *Seq {
 
 			// Respect MaxLiterals limit
 			if len(lits) >= e.config.MaxLiterals {
-				return NewSeq(lits...)
+				result := NewSeq(lits...)
+				result.partialCoverage = true
+				return result
 			}
 		}
 	}
@@ -1238,4 +1274,17 @@ func isWildcardOrRepetition(re *syntax.Regexp) bool {
 // runeSliceToBytes converts []rune to []byte using UTF-8 encoding.
 func runeSliceToBytes(runes []rune) []byte {
 	return []byte(string(runes))
+}
+
+// containsRuneError reports whether runes include U+FFFD. A literal U+FFFD
+// compiles to either the valid 3-byte encoding or LookInvalidUTF8 -> one byte
+// 0x80-0xFF, so its byte encoding is not unique and cannot be used as an exact
+// prefilter literal.
+func containsRuneError(runes []rune) bool {
+	for _, r := range runes {
+		if r == utf8.RuneError {
+			return true
+		}
+	}
+	return false
 }
