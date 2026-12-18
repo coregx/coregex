@@ -153,7 +153,7 @@ fix: correct epsilon-closure in NFA compilation
 docs: update README with performance benchmarks
 refactor: simplify DFA state cache implementation
 test: add fuzz tests for memchr edge cases
-chore: update go.mod to Go 1.25.4
+chore: bump dependencies
 perf: optimize Teddy SIMD prefilter for AVX2
 ```
 
@@ -202,7 +202,7 @@ perf: optimize Teddy SIMD prefilter for AVX2
 
 ### Prerequisites
 
-- Go 1.25 or later
+- Go (see the version requirement in [README](README.md))
 - golangci-lint
 - GCC or Clang (for race detector)
 - Optional: WSL2 with Go (for Windows users without GCC)

@@ -3,7 +3,7 @@ name: Tests
 # Testing Strategy:
 # - Tests run on Linux, macOS, and Windows (cross-platform library)
 # - Regex engine with SIMD assembly - must work everywhere
-# - Go 1.27+ required (matches go.mod requirement)
+# - Go: stable (latest release) plus the go.mod minimum (test-minimum job)
 # - Zero external dependencies (except golang.org/x/sys for CPU detection)
 #
 # Branch Strategy (Git Flow):
@@ -27,6 +27,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # Never download a newer Go behind our back: the job must run the Go it asked for,
+  # or the minimum test proves nothing.
+  GOTOOLCHAIN: local
+
 jobs:
   # Unit tests - Cross-platform
   unit-tests:
@@ -38,7 +43,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        go-version: ['1.27']  # Match go.mod requirement
+        go-version: ['stable']  # latest Go; the go.mod minimum is tested by test-minimum
 
     steps:
     - name: Checkout code
@@ -74,6 +79,39 @@ jobs:
         name: codecov-unit
         fail_ci_if_error: false
 
+  # The go.mod `go` line is the promise to importers; this job tests exactly that line.
+  test-minimum:
+    name: Test - Go minimum
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Go (go.mod minimum)
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        cache: true
+
+    - name: Print Go version
+      run: go version
+
+    - name: Run tests
+      run: go test -count=1 ./...
+
+  # go.mod's `go` line and the README's one Requirements line must agree (fail closed).
+  readme-parity:
+    name: Requirements parity
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Check Go version statement
+      uses: ./.github/actions/check-go-version-statement
+
   # 32-bit build verification (GOARCH=386)
   # GoAWK tests on 386, we must support it
   build-386:
@@ -87,7 +125,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.27'
+        go-version: stable
         cache: true
 
     - name: Build for 386
@@ -108,7 +146,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.27'
+        go-version: stable
         cache: true
 
     - name: Run golangci-lint
@@ -129,7 +167,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.27'
+        go-version: stable
         cache: true
 
     - name: Check formatting
@@ -159,7 +197,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.27'
+        go-version: stable
         cache: true
 
     - name: Run benchmark smoke test
@@ -172,3 +210,23 @@ jobs:
         go test -bench=BenchmarkMemchr/AVX2_4096 -benchmem -count=1 ./simd/ || true
         go test -bench=BenchmarkMemmem/AVX2_4096 -benchmem -count=1 ./simd/ || true
         go test -bench=BenchmarkReverseSuffix -benchmem -count=1 ./meta/ || true
+
+  # The one required check. `if: always()` and the explicit result check matter: a job that
+  # is skipped (for example because a job it needs failed) counts as passed for a required
+  # check, so a gate without them can let a red PR through. benchmarks is push-only and
+  # continue-on-error, so it stays out.
+  required:
+    name: Required checks
+    if: always()
+    needs: [unit-tests, test-minimum, readme-parity, build-386, lint, formatting]
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Every required job succeeded
+      env:
+        RESULTS: ${{ join(needs.*.result, ' ') }}
+      run: |
+        echo "results: $RESULTS"
+        for r in $RESULTS; do
+          if [ "$r" != success ]; then echo "a required job ended with: $r"; exit 1; fi
+        done

@@ -1,7 +1,6 @@
 # coregex
 
 [![GitHub Release](https://img.shields.io/github/v/release/coregx/coregex?style=flat-square&logo=github&color=blue)](https://github.com/coregx/coregex/releases/latest)
-[![Go Version](https://img.shields.io/github/go-mod/go-version/coregx/coregex?style=flat-square&logo=go)](https://go.dev/dl/)
 [![Go Reference](https://pkg.go.dev/badge/github.com/coregx/coregex.svg)](https://pkg.go.dev/github.com/coregx/coregex)
 [![CI](https://img.shields.io/github/actions/workflow/status/coregx/coregex/test.yml?branch=main&style=flat-square&logo=github-actions&label=CI)](https://github.com/coregx/coregex/actions)
 [![Go Report Card](https://goreportcard.com/badge/github.com/coregx/coregex?style=flat-square)](https://goreportcard.com/report/github.com/coregx/coregex)
@@ -15,6 +14,8 @@
 High-performance regex engine for Go. Drop-in replacement for `regexp` with **3-3000x speedup**.\*
 
 <sub>\* Typical speedup 15-240x on real-world patterns. 1000x+ achieved on [specific edge cases](https://github.com/kolkov/regex-bench#extreme-speedups-1000-3000x) where prefilters skip entire input (e.g., IP pattern on text with no digits).</sub>
+
+**Requirements:** Go 1.27 or newer
 
 ## Why coregex?
 
@@ -32,7 +33,7 @@ coregex brings Rust regex-crate architecture to Go:
 go get github.com/coregx/coregex
 ```
 
-Requires Go 1.27+. Minimal dependencies (`golang.org/x/sys`, `github.com/coregx/ahocorasick`).
+Minimal dependencies: `golang.org/x/sys`, `github.com/coregx/ahocorasick`.
 
 ## Quick Start
 
@@ -138,7 +139,7 @@ matched := re.IsMatch(text)
 // Zero allocations — single match indices
 start, end, found := re.FindIndices(text)
 
-// Zero allocations — iterator over all matches (Go 1.23+)
+// Zero allocations — iterator over all matches
 for m := range re.AllIndex(data) {
     fmt.Printf("match at [%d, %d]\n", m[0], m[1])
 }
