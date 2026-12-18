@@ -20,11 +20,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `\b$` matched `"word!"`. The `ReverseAnchored` strategy searches with a
   reverse NFA that drops `\b` and `\B`, so patterns with word boundaries now use
   another strategy, as `ReverseSuffix` and `ReverseInner` already do
+  (reported and fixed by [@wleeaf](https://github.com/wleeaf) in
+  [#196](https://github.com/coregx/coregex/pull/196))
 - **Wrong results when a reverse DFA fell back to the NFA**: with a large Unicode
   class, `\pL$` did not match `"é"` and returned `[0 3]` on `"bé"`. When the
   reverse DFA gives up (here on its determinization limit), the PikeVM fallback
   ran the reverse NFA forward over the input. It now runs it over the reversed
-  input and returns the leftmost start, as the DFA does
+  input and returns the leftmost start, as the DFA does (reported and fixed by
+  [@wleeaf](https://github.com/wleeaf) in
+  [#197](https://github.com/coregx/coregex/pull/197))
+- **Word boundaries and the invalid-UTF-8 guard erased in reverse start
+  searches**: generic `UseDFA`/`UseBoundedBacktracker` built a reverse DFA for
+  `\b`/`\B` patterns (`(?:\bfoo|\bbar).*` on `"xfoo bar"` returned `[1 8]`
+  instead of `[5 8]`), and reverse strategies could split a valid UTF-8 rune
+  (`�$` matched a continuation byte of `"é"`, `..$` matched `"é"`).
+  Patterns with those non-universal assertions now stay on forward strategies;
+  universal `.*`/`.+` dots keep the reverse fast paths, whose `Match` is verified
+  with the forward DFA. Literal extraction no longer treats U+FFFD as its valid
+  3-byte encoding alone
+- **`SearchReverseLimited` bypassed its anti-quadratic guard on NFA fallback**:
+  after a determinization failure the fallback scanned the full `[start,end)`
+  window even when `minStart` was above `start`; it now returns
+  `SearchReverseLimitedQuadratic` so the caller uses its one-shot forward fallback
+- **`FindAll` and `Count` ignored `Regex.Longest` on the direct DFA path**:
+  `a|aa` on `"aa"` after `Longest` returned two `a` matches instead of one `aa`
+- **`ReverseInner` could span newlines with a non-dotall universal `.*`**:
+  `.*error.*` on `"x\nerror\n"` returned `[0 8]` instead of `[2 7]`; the O(1)
+  universal shortcut now applies only to `(?s)` dots
 
 ### Planned
 - Look-around assertions
