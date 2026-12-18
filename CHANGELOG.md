@@ -51,6 +51,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matched `"innerY"` and `.+inner.*` matched `"inner"`; `FindAll` also returned
   the whole input for `(?s).*inner.+` on `"Xinner"`. Only dotall `.*` may take
   the whole-input shortcut, and an empty prefix/suffix no longer satisfies `.+`
+- **Reverse fast paths restored for byte-complete negated classes**: the
+  LookInvalidUTF8 guard also demoted `[^\s]+\.txt` and `UseDFA` patterns such as
+  `password=[^&\s"]+` / `/api/[^ "]+` to per-match PikeVM or `UseBoth`
+  (20-250x slower on log workloads). An unbounded `*`/`+` of a class covering
+  every non-ASCII rune is now allowed in `ReverseSuffix` and bidirectional
+  `UseDFA` when separated from other FFFD-capable tokens by rune-boundary
+  delimiters; adjacent tokens (`(?s).+.+$`, `[^\s]+[^ ]+$`), bounded repeats,
+  non-ASCII exclusions and FoldCase delimiters stay guarded
+- **`ReverseInner` fell back to full-input PikeVM when no inner literal
+  existed**: after removing the non-dotall universal shortcut, `Find`/`FindAll`
+  for `.*error.*` on no-match input scanned the whole input with PikeVM
+  (0.7 ms -> seconds on 6 MB). It now returns no match directly when the inner
+  literal set is complete; partial literal sets still fall back
+- **`Longest` ignored by reverse strategies**: `(?U).*foo.*` after `Longest()`
+  returned `[0 3]` on `"foobar"` instead of `[0 6]`, and `(?m)(?U)^.*\.php`
+  was similarly short. Reverse strategies now route `Longest` searches to the
+  PikeVM, matching stdlib for `Find`, `FindAll`, `Count` and submatches
 
 ### Planned
 - Look-around assertions
