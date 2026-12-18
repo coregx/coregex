@@ -83,6 +83,41 @@ func isStartAnchorOnly(re *syntax.Regexp) bool {
 
 // endsWithUniversalMatch checks if suffix AST ends with .* (greedy any).
 // For suffix like `connection.*`, this detects the trailing .*.
+// isDotallUniversal reports whether re is .* or .+ with a dot that matches
+// newlines ((?s)), so the match can span the whole input.
+func isDotallUniversal(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	for re.Op == syntax.OpCapture && len(re.Sub) == 1 {
+		re = re.Sub[0]
+	}
+	if (re.Op == syntax.OpStar || re.Op == syntax.OpPlus) && len(re.Sub) == 1 {
+		return re.Sub[0].Op == syntax.OpAnyChar
+	}
+	return false
+}
+
+// endsWithDotallUniversal reports whether re ends with a dotall .* or .+.
+func endsWithDotallUniversal(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	switch re.Op {
+	case syntax.OpCapture:
+		if len(re.Sub) == 1 {
+			return endsWithDotallUniversal(re.Sub[0])
+		}
+	case syntax.OpConcat:
+		if len(re.Sub) > 0 {
+			return endsWithDotallUniversal(re.Sub[len(re.Sub)-1])
+		}
+	default:
+		return isDotallUniversal(re)
+	}
+	return false
+}
+
 func endsWithUniversalMatch(re *syntax.Regexp) bool {
 	if re == nil {
 		return false
@@ -153,6 +188,7 @@ type ReverseInnerSearcher struct {
 	innerLen        int         // Length of the inner literal for calculating positions
 	universalPrefix bool        // True if prefix is .* (matches everything from start)
 	universalSuffix bool        // True if suffix ends with .* (matches everything to end)
+	universalDotall bool        // True if both universal dots also match newlines (?s)
 	startAnchored   bool        // True if prefix only contains start anchors (^, ^+, etc.)
 	fwdCachePool    sync.Pool
 	revCachePool    sync.Pool
@@ -221,6 +257,13 @@ func NewReverseInnerSearcher(
 		prefixNFA = fullNFA
 	}
 
+	// A dot/class/literal with LookInvalidUTF8 loses its guard in the reverse
+	// NFA; a universal .* / .+ prefix is unaffected, anything else is rejected.
+	universalPrefix := isUniversalMatch(innerInfo.PrefixAST)
+	if hasUnsafeLookInvalidUTF8(innerInfo.PrefixAST) {
+		return nil, ErrUnsafeReverseLook
+	}
+
 	// Build reverse NFA from prefix
 	reverseNFA := nfa.Reverse(prefixNFA)
 
@@ -259,8 +302,8 @@ func NewReverseInnerSearcher(
 	// For patterns like `.*connection.*`:
 	//   - universalPrefix: .* prefix means match always starts at 0
 	//   - universalSuffix: .* suffix means match always ends at len(haystack)
-	universalPrefix := isUniversalMatch(innerInfo.PrefixAST)
 	universalSuffix := endsWithUniversalMatch(innerInfo.SuffixAST)
+	universalDotall := isDotallUniversal(innerInfo.PrefixAST) && endsWithDotallUniversal(innerInfo.SuffixAST)
 	// Check if prefix is only start anchors (^, ^+, etc.) - trivially matches at position 0
 	startAnchored := isStartAnchorOnly(innerInfo.PrefixAST)
 
@@ -274,6 +317,7 @@ func NewReverseInnerSearcher(
 		innerLen:        innerLen,
 		universalPrefix: universalPrefix,
 		universalSuffix: universalSuffix,
+		universalDotall: universalDotall,
 		startAnchored:   startAnchored,
 	}
 	s.fwdCachePool = sync.Pool{
@@ -329,7 +373,8 @@ func (s *ReverseInnerSearcher) Find(haystack []byte) *Match {
 	//   - Match end is ALWAYS len(haystack) (because .* matches any suffix to end)
 	// We can skip expensive DFA scans and just verify with fast IsMatch.
 	// This reduces Find from O(n) DFA scan to O(1) for common patterns!
-	if s.universalPrefix && s.universalSuffix {
+	// Only valid for (?s) dots: a non-dotall .* stops at newlines.
+	if s.universalPrefix && s.universalSuffix && s.universalDotall {
 		if s.IsMatch(haystack) {
 			return NewMatch(0, len(haystack), haystack)
 		}
@@ -531,7 +576,8 @@ func (s *ReverseInnerSearcher) findIndicesAtImpl(haystack []byte, at int, fwdCac
 
 	// UNIVERSAL MATCH OPTIMIZATION:
 	// For patterns like `.*connection.*` where both prefix and suffix are universal (.*)
-	if s.universalPrefix && s.universalSuffix {
+	// Only valid for (?s) dots: a non-dotall .* stops at newlines.
+	if s.universalPrefix && s.universalSuffix && s.universalDotall {
 		// Just check if there's an inner literal anywhere from 'at'
 		pos := s.prefilter.Find(haystack, at)
 		if pos >= 0 {

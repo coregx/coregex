@@ -1,12 +1,61 @@
 package meta
 
 import (
+	"errors"
 	"regexp/syntax"
 
 	"github.com/coregx/coregex/literal"
 	"github.com/coregx/coregex/nfa"
 	"github.com/coregx/coregex/prefilter"
 )
+
+// ErrUnsafeReverseLook is returned when a pattern's NFA contains a look
+// assertion that reverse NFA construction erases (word boundaries or the
+// invalid-UTF-8 guard) and the strategy cannot preserve its semantics.
+var ErrUnsafeReverseLook = errors.New("reverse strategy cannot preserve look assertion")
+
+// hasUnsafeLookInvalidUTF8 reports whether re contains a construct whose
+// LookInvalidUTF8 fallback changes the language when reverse NFA construction
+// erases the assertion. Universal .* / .+ match every byte sequence without
+// 0x0A with or without the guard (only the per-byte encoding differs), so they
+// are safe; a dot or class/literal that can match U+FFFD anywhere else is not.
+func hasUnsafeLookInvalidUTF8(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	switch re.Op {
+	case syntax.OpStar, syntax.OpPlus:
+		if len(re.Sub) == 1 {
+			op := re.Sub[0].Op
+			if op == syntax.OpAnyChar || op == syntax.OpAnyCharNotNL {
+				return false
+			}
+		}
+		// Non-universal repetition: fall through to inspect the subexpression.
+	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+		return true
+	case syntax.OpLiteral:
+		for _, r := range re.Rune {
+			if r == 0xFFFD {
+				return true
+			}
+		}
+		return false
+	case syntax.OpCharClass:
+		for i := 0; i+1 < len(re.Rune); i += 2 {
+			if re.Rune[i] <= 0xFFFD && re.Rune[i+1] >= 0xFFFD {
+				return true
+			}
+		}
+		return false
+	}
+	for _, sub := range re.Sub {
+		if hasUnsafeLookInvalidUTF8(sub) {
+			return true
+		}
+	}
+	return false
+}
 
 // Strategy represents the execution strategy for regex matching.
 //
@@ -611,6 +660,20 @@ func isWildcardSubexpression(re *syntax.Regexp) bool {
 	return false
 }
 
+// reverseSuffixSafe reports whether a suffix reverse strategy may be used:
+// the pattern shape must be whitelisted and must not carry a LookInvalidUTF8
+// that reverse NFA construction would erase.
+func reverseSuffixSafe(re *syntax.Regexp, unsafeInvalid bool) bool {
+	return isSafeForReverseSuffix(re) && !unsafeInvalid
+}
+
+// reverseInnerSafe reports whether a reverse inner strategy may be used: the
+// whitelist must pass and the prefix AST must not carry a LookInvalidUTF8 that
+// the reverse NFA would erase.
+func reverseInnerSafe(re, prefixAST *syntax.Regexp) bool {
+	return isSafeForReverseInner(re) && !hasUnsafeLookInvalidUTF8(prefixAST)
+}
+
 func isSafeForReverseSuffix(re *syntax.Regexp) bool {
 	switch re.Op {
 	case syntax.OpConcat:
@@ -975,6 +1038,9 @@ func selectReverseStrategy(n *nfa.NFA, re *syntax.Regexp, literals *literal.Seq,
 	if hasWordBoundary(re) {
 		return 0
 	}
+	// LookInvalidUTF8 is also erased by reverse NFA construction; only patterns
+	// whose dot/class/literal occurrences are universal .* / .+ are unaffected.
+	unsafeInvalid := hasUnsafeLookInvalidUTF8(re)
 
 	if n.IsAlwaysAnchored() || nfa.IsPatternEndAnchored(re) {
 		return 0 // Anchored patterns use other strategies
@@ -1030,7 +1096,7 @@ func selectReverseStrategy(n *nfa.NFA, re *syntax.Regexp, literals *literal.Seq,
 			// Use whitelist approach: only enable ReverseSuffix for patterns
 			// where reverse search is proven to work correctly.
 			// Patterns like "0?0", "0?^0" have bugs in reverse NFA.
-			if !isSafeForReverseSuffix(re) {
+			if !reverseSuffixSafe(re, unsafeInvalid) {
 				return 0 // Fall through to other strategies
 			}
 			return UseReverseSuffix // Good suffix literal available
@@ -1041,7 +1107,8 @@ func selectReverseStrategy(n *nfa.NFA, re *syntax.Regexp, literals *literal.Seq,
 	// for Teddy multi-suffix prefilter. This handles patterns like `.*\.(txt|log|md)`.
 	// Must also pass isSafeForReverseSuffix to reject patterns without wildcard prefix
 	// (e.g., `[cgt]gggtaaa|tttaccc[acg]` — Issue #116).
-	if isSafeForReverseSuffix(re) && shouldUseReverseSuffixSet(literals, suffixLiterals) {
+	if reverseSuffixSafe(re, unsafeInvalid) &&
+		shouldUseReverseSuffixSet(literals, suffixLiterals) {
 		return UseReverseSuffixSet
 	}
 
@@ -1064,7 +1131,7 @@ func selectReverseStrategy(n *nfa.NFA, re *syntax.Regexp, literals *literal.Seq,
 			// Use whitelist approach: only enable ReverseInner for patterns
 			// where reverse search is proven to work correctly.
 			// Patterns like "A*20*" have Star of Literal, not AnyChar wildcard.
-			if !isSafeForReverseInner(re) {
+			if !reverseInnerSafe(re, innerInfo.PrefixAST) {
 				return 0 // Fall through to other strategies
 			}
 			return UseReverseInner // Inner literal available - use ReverseInner
@@ -1372,13 +1439,15 @@ func SelectStrategy(n *nfa.NFA, re *syntax.Regexp, literals *literal.Seq, config
 	// Note: We must avoid UseReverseAnchored for patterns that contain any start
 	// anchor (^ or \A), even in alternations like `^a?$|^b?$`. The reverse DFA
 	// cannot properly handle start anchors and would produce false positives.
-	// The same goes for word boundaries (\b, \B), which the reverse NFA drops:
-	// `word\B$` would match "word".
+	// The same goes for word boundaries (\b, \B) and the invalid-UTF-8 guard,
+	// which the reverse NFA drops: `word\B$` would match "word" and `.$` would
+	// match a continuation byte inside a valid rune.
 	isStartAnchored := n.IsAlwaysAnchored()
 	isEndAnchored := re != nil && nfa.IsPatternEndAnchored(re)
 	hasStartAnchor := re != nil && nfa.IsPatternStartAnchored(re)
 
-	if re != nil && config.EnableDFA && isEndAnchored && !isStartAnchored && !hasStartAnchor && !hasWordBoundary(re) {
+	if re != nil && config.EnableDFA && isEndAnchored && !isStartAnchored && !hasStartAnchor &&
+		!hasWordBoundary(re) && !hasUnsafeLookInvalidUTF8(re) {
 		// Perfect candidate for reverse search
 		// Example: "pattern.*suffix$" on large haystack
 		// Forward: O(n*m) tries, Reverse: O(m) one try

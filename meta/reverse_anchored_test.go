@@ -7,46 +7,55 @@ import (
 // TestReverseAnchored_Simple tests basic end-anchored pattern matching
 func TestReverseAnchored_Simple(t *testing.T) {
 	tests := []struct {
-		name     string
-		pattern  string
-		haystack string
-		want     string
-		wantPos  [2]int // [start, end]
+		name         string
+		pattern      string
+		haystack     string
+		want         string
+		wantPos      [2]int // [start, end]
+		wantStrategy Strategy
 	}{
 		{
-			name:     "simple literal with $",
-			pattern:  "abc$",
-			haystack: "xxxabc",
-			want:     "abc",
-			wantPos:  [2]int{3, 6},
+			name:         "simple literal with $",
+			pattern:      "abc$",
+			haystack:     "xxxabc",
+			want:         "abc",
+			wantPos:      [2]int{3, 6},
+			wantStrategy: UseReverseAnchored,
 		},
 		{
-			name:     "pattern with dot and $",
-			pattern:  "a.c$",
-			haystack: "xxxabc",
-			want:     "abc",
-			wantPos:  [2]int{3, 6},
+			// A non-universal dot carries LookInvalidUTF8, which the reverse NFA
+			// drops (it would match continuation bytes inside valid runes), so the
+			// pattern takes the forward DFA instead.
+			name:         "pattern with dot and $",
+			pattern:      "a.c$",
+			haystack:     "xxxabc",
+			want:         "abc",
+			wantPos:      [2]int{3, 6},
+			wantStrategy: UseDFA,
 		},
 		{
-			name:     "character class with $",
-			pattern:  "[abc]$",
-			haystack: "xxxb",
-			want:     "b",
-			wantPos:  [2]int{3, 4},
+			name:         "character class with $",
+			pattern:      "[abc]$",
+			haystack:     "xxxb",
+			want:         "b",
+			wantPos:      [2]int{3, 4},
+			wantStrategy: UseReverseAnchored,
 		},
 		{
-			name:     "longer pattern with $",
-			pattern:  "hello world$",
-			haystack: "say hello world",
-			want:     "hello world",
-			wantPos:  [2]int{4, 15},
+			name:         "longer pattern with $",
+			pattern:      "hello world$",
+			haystack:     "say hello world",
+			want:         "hello world",
+			wantPos:      [2]int{4, 15},
+			wantStrategy: UseReverseAnchored,
 		},
 		{
-			name:     "pattern with repetition and $",
-			pattern:  "a+b$",
-			haystack: "xxxaaab",
-			want:     "aaab",
-			wantPos:  [2]int{3, 7},
+			name:         "pattern with repetition and $",
+			pattern:      "a+b$",
+			haystack:     "xxxaaab",
+			want:         "aaab",
+			wantPos:      [2]int{3, 7},
+			wantStrategy: UseReverseAnchored,
 		},
 	}
 
@@ -58,8 +67,8 @@ func TestReverseAnchored_Simple(t *testing.T) {
 			}
 
 			// Verify strategy selection
-			if engine.Strategy() != UseReverseAnchored {
-				t.Errorf("Expected UseReverseAnchored strategy, got %v", engine.Strategy())
+			if engine.Strategy() != tt.wantStrategy {
+				t.Errorf("Expected %v strategy, got %v", tt.wantStrategy, engine.Strategy())
 			}
 
 			// Test Find

@@ -1,0 +1,85 @@
+package coregex
+
+import (
+	"fmt"
+	"regexp"
+	"testing"
+)
+
+func compareReverseWithStdlib(t *testing.T, pattern, input string) {
+	t.Helper()
+	std := regexp.MustCompile(pattern)
+	re, err := Compile(pattern)
+	if err != nil {
+		t.Fatalf("Compile(%q): %v", pattern, err)
+	}
+
+	if got, want := re.MatchString(input), std.MatchString(input); got != want {
+		t.Errorf("pattern %q, input %q: MatchString = %v, stdlib = %v", pattern, input, got, want)
+	}
+	if got, want := re.FindStringIndex(input), std.FindStringIndex(input); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("pattern %q, input %q: FindStringIndex = %v, stdlib = %v", pattern, input, got, want)
+	}
+	if got, want := re.FindAllStringIndex(input, -1), std.FindAllStringIndex(input, -1); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("pattern %q, input %q: FindAllStringIndex = %v, stdlib = %v", pattern, input, got, want)
+	}
+	if got, want := re.CountString(input, -1), len(std.FindAllStringIndex(input, -1)); got != want {
+		t.Errorf("pattern %q, input %q: CountString = %d, stdlib = %d", pattern, input, got, want)
+	}
+	if got, want := re.ReplaceAllLiteralString(input, "X"), std.ReplaceAllLiteralString(input, "X"); got != want {
+		t.Errorf("pattern %q, input %q: ReplaceAllLiteralString = %q, stdlib = %q", pattern, input, got, want)
+	}
+}
+
+// TestReverseWordBoundaryGenericDFA covers the counterexample where a
+// word-boundary pattern with literals selects generic UseDFA and its reverse
+// start search uses an assertion-free reverse NFA.
+func TestReverseWordBoundaryGenericDFA(t *testing.T) {
+	cases := []struct{ pattern, input string }{
+		{`(?:\bfoo|\bbar).*`, "xfoo bar"},
+		{`\bfoo|foo.*`, "xfoo bar"},
+		{`(?:\bfoo|\bbar).*`, "foo bar"},
+		{`(?:\bfoo|\bbar).*`, "xfoo\nbar"},
+	}
+	for _, c := range cases {
+		compareReverseWithStdlib(t, c.pattern, c.input)
+	}
+}
+
+// TestReverseLookInvalidUTF8Differential checks that LookInvalidUTF8 is not
+// lost in reverse paths: valid runes ending in a continuation byte must not be
+// split into a fake U+FFFD, while orphan/truncated bytes must still match a
+// literal U+FFFD and a dot.
+func TestReverseLookInvalidUTF8Differential(t *testing.T) {
+	fffd := "�"
+	patterns := []string{
+		fffd + `$`,
+		`.$`,
+		`..$`,
+		`[^é]b$`,
+		fffd + `\.txt`,
+		`.*` + fffd + `\.txt`,
+		`[^\s]+\.txt`,
+		`(?m)^/.*\.php`,
+		`.*error.*`,
+	}
+	inputs := []string{
+		"é",
+		"ｽ", // U+FF7D: EF BD BD (ends with BD, a continuation byte)
+		"\xbd",
+		"\xef\xbd",
+		"\xef\xbf\xbd",
+		"\xbd.txt",
+		"\xef\xbd\xbd.txt",
+		"\xef\xbf\xbd.txt",
+		"\xc3\xa9.txt",
+		"x\nerror\n",
+		"/usr/local/index.php\nno",
+		"plain text",
+	}
+	for _, p := range patterns {
+		for _, in := range inputs {
+			compareReverseWithStdlib(t, p, in)
+		}
+	}
+}

@@ -192,6 +192,14 @@ func buildReverseDFA(
 	dfaConfig lazy.Config,
 	pf prefilter.Prefilter,
 ) strategyEngines {
+	// Reverse NFA construction turns StateLook assertions into epsilon edges.
+	// A reverse start search is exact only when the reverse NFA does not drop an
+	// assertion that constrains the match (word boundaries, the invalid-UTF-8
+	// guard); leave reverseDFA nil so callers take their exact forward/PikeVM paths.
+	if hasWordBoundary(re) || hasUnsafeLookInvalidUTF8(re) {
+		return result
+	}
+
 	// Reverse DFA config: disable break-at-match so the reverse search continues
 	// past matches to find the leftmost match start (greedy continuation).
 	revDFAConfig := dfaConfig
