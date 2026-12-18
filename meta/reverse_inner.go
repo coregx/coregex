@@ -207,6 +207,7 @@ type ReverseInnerSearcher struct {
 	universalPrefixEmpty bool        // True if the universal prefix also matches the empty string (.* or empty)
 	universalSuffix      bool        // True if suffix ends with .* or .+ (matches everything to end)
 	universalDotall      bool        // True if both universal dots are dotall .* (match spans whole input)
+	innerComplete        bool        // True if the inner literal prefilter covers every possible match
 	startAnchored        bool        // True if prefix only contains start anchors (^, ^+, etc.)
 	fwdCachePool         sync.Pool
 	revCachePool         sync.Pool
@@ -238,8 +239,9 @@ func NewReverseInnerSearcher(
 	innerInfo *literal.InnerLiteralInfo,
 	config lazy.Config,
 ) (*ReverseInnerSearcher, error) {
-	// Validate input
-	if innerInfo == nil || innerInfo.Literals == nil || innerInfo.Literals.IsEmpty() {
+	// Validate input: a partial literal set cannot gate candidates safely.
+	if innerInfo == nil || innerInfo.Literals == nil || innerInfo.Literals.IsEmpty() ||
+		innerInfo.Literals.IsPartialCoverage() {
 		return nil, ErrNoInnerLiterals
 	}
 
@@ -338,6 +340,7 @@ func NewReverseInnerSearcher(
 		universalPrefixEmpty: universalPrefixEmpty,
 		universalSuffix:      universalSuffix,
 		universalDotall:      universalDotall,
+		innerComplete:        !innerInfo.Literals.IsPartialCoverage(),
 		startAnchored:        startAnchored,
 	}
 	s.fwdCachePool = sync.Pool{
@@ -417,13 +420,19 @@ func (s *ReverseInnerSearcher) Find(haystack []byte) *Match {
 	defer s.revCachePool.Put(revCache)
 	defer s.fwdCachePool.Put(fwdCache)
 
+	sawCandidate := false
 	for {
 		// Find next inner literal candidate
 		pos := s.prefilter.Find(haystack, searchStart)
 		if pos == -1 {
-			// No more candidates
+			// With a complete inner literal set, no candidate means no match.
+			// A partial set must still use the full-pattern fallback below.
+			if !sawCandidate && s.innerComplete {
+				return nil
+			}
 			break
 		}
+		sawCandidate = true
 
 		// QUADRATIC BEHAVIOR DETECTION (from rust-regex):
 		// If the new candidate starts before the end of last forward scan,
@@ -611,12 +620,17 @@ func (s *ReverseInnerSearcher) findIndicesAtImpl(haystack []byte, at int, fwdCac
 	// Search for inner literal starting from 'at'
 	searchStart := at
 	minMatchStart := at // Anti-quadratic guard for reverse scans
+	sawCandidate := false
 	for {
 		// Find next inner literal candidate
 		pos := s.prefilter.Find(haystack, searchStart)
 		if pos == -1 {
+			if !sawCandidate && s.innerComplete {
+				return -1, -1, false
+			}
 			break
 		}
+		sawCandidate = true
 
 		// Step 1: Reverse search on PREFIX portion with anti-quadratic guard
 		// Use minMatchStart to avoid re-scanning regions already checked

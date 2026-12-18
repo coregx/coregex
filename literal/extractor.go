@@ -798,20 +798,26 @@ func (e *Extractor) extractInner(re *syntax.Regexp, depth int) *Seq {
 		// Union of all alternatives
 		// If ANY alternative has no inner literal requirement, the whole alternation has none
 		var allLits []Literal
+		partial := false
 		for _, sub := range re.Sub {
 			seq := e.extractInner(sub, depth+1)
 			if seq.IsEmpty() {
 				// This branch has no inner literal requirement
 				return NewSeq()
 			}
+			partial = partial || seq.IsPartialCoverage()
 			for i := 0; i < seq.Len(); i++ {
 				allLits = append(allLits, seq.Get(i))
 				if len(allLits) >= e.config.MaxLiterals {
-					return NewSeq(allLits...)
+					result := NewSeq(allLits...)
+					result.partialCoverage = true
+					return result
 				}
 			}
 		}
-		return NewSeq(allLits...)
+		result := NewSeq(allLits...)
+		result.partialCoverage = partial
+		return result
 
 	case syntax.OpCharClass:
 		return e.expandCharClass(re)
@@ -902,6 +908,7 @@ func (e *Extractor) expandCaseFoldLiteral(runes []rune) *Seq {
 	result.Dedup()
 	if result.Len() > e.config.MaxLiterals {
 		result.literals = result.literals[:e.config.MaxLiterals]
+		result.partialCoverage = true
 	}
 	return result
 }
@@ -1018,7 +1025,9 @@ func (e *Extractor) expandCharClass(re *syntax.Regexp) *Seq {
 
 			// Respect MaxLiterals limit
 			if len(lits) >= e.config.MaxLiterals {
-				return NewSeq(lits...)
+				result := NewSeq(lits...)
+				result.partialCoverage = true
+				return result
 			}
 		}
 	}
