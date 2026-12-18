@@ -47,6 +47,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ReverseInner` could span newlines with a non-dotall universal `.*`**:
   `.*error.*` on `"x\nerror\n"` returned `[0 8]` instead of `[2 7]`; the O(1)
   universal shortcut now applies only to `(?s)` dots
+- **`ReverseInner` universal shortcuts treated `.+` as empty**: `(?s).+inner.+`
+  matched `"innerY"` and `.+inner.*` matched `"inner"`; `FindAll` also returned
+  the whole input for `(?s).*inner.+` on `"Xinner"`. Only dotall `.*` may take
+  the whole-input shortcut, and an empty prefix/suffix no longer satisfies `.+`
 
 ### Planned
 - Look-around assertions

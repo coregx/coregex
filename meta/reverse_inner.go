@@ -44,6 +44,25 @@ func isUniversalMatch(re *syntax.Regexp) bool {
 	return false
 }
 
+// isUniversalPrefixEmpty reports whether the prefix can match an empty string
+// at position 0. Both `.*` and `.+` are universal, but only `.*` (and the
+// empty match) may satisfy the prefix without consuming a rune.
+func isUniversalPrefixEmpty(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	switch re.Op {
+	case syntax.OpStar:
+		if len(re.Sub) == 1 {
+			sub := re.Sub[0]
+			return sub.Op == syntax.OpAnyChar || sub.Op == syntax.OpAnyCharNotNL
+		}
+	case syntax.OpEmptyMatch:
+		return true
+	}
+	return false
+}
+
 // isStartAnchorOnly checks if an AST only contains start-of-text/line anchors.
 // Patterns like ^, ^+, ^^^ only match at position 0, so if inner literal is
 // found at position 0, the prefix trivially matches.
@@ -81,43 +100,41 @@ func isStartAnchorOnly(re *syntax.Regexp) bool {
 	return false
 }
 
-// endsWithUniversalMatch checks if suffix AST ends with .* (greedy any).
-// For suffix like `connection.*`, this detects the trailing .*.
-// isDotallUniversal reports whether re is .* or .+ with a dot that matches
-// newlines ((?s)), so the match can span the whole input.
-func isDotallUniversal(re *syntax.Regexp) bool {
+// isDotallStar reports whether re is .* with a dot that matches newlines
+// ((?s)). Only the star form may take the whole-input shortcut: .+ requires
+// at least one prefix/suffix rune.
+func isDotallStar(re *syntax.Regexp) bool {
 	if re == nil {
 		return false
 	}
 	for re.Op == syntax.OpCapture && len(re.Sub) == 1 {
 		re = re.Sub[0]
 	}
-	if (re.Op == syntax.OpStar || re.Op == syntax.OpPlus) && len(re.Sub) == 1 {
-		return re.Sub[0].Op == syntax.OpAnyChar
-	}
-	return false
+	return re.Op == syntax.OpStar && len(re.Sub) == 1 && re.Sub[0].Op == syntax.OpAnyChar
 }
 
-// endsWithDotallUniversal reports whether re ends with a dotall .* or .+.
-func endsWithDotallUniversal(re *syntax.Regexp) bool {
+// endsWithDotallStar reports whether re ends with a dotall .*.
+func endsWithDotallStar(re *syntax.Regexp) bool {
 	if re == nil {
 		return false
 	}
 	switch re.Op {
 	case syntax.OpCapture:
 		if len(re.Sub) == 1 {
-			return endsWithDotallUniversal(re.Sub[0])
+			return endsWithDotallStar(re.Sub[0])
 		}
 	case syntax.OpConcat:
 		if len(re.Sub) > 0 {
-			return endsWithDotallUniversal(re.Sub[len(re.Sub)-1])
+			return endsWithDotallStar(re.Sub[len(re.Sub)-1])
 		}
 	default:
-		return isDotallUniversal(re)
+		return isDotallStar(re)
 	}
 	return false
 }
 
+// endsWithUniversalMatch checks if suffix AST ends with .* (greedy any).
+// For suffix like `connection.*`, this detects the trailing .*.
 func endsWithUniversalMatch(re *syntax.Regexp) bool {
 	if re == nil {
 		return false
@@ -179,19 +196,20 @@ var ErrNoInnerLiterals = errors.New("no inner literals available for ReverseInne
 //	// ReverseInner: prefilter finds 5 "connection" positions, bidirectional DFA verifies (~5 attempts)
 //	// Speedup: ~200,000x
 type ReverseInnerSearcher struct {
-	forwardNFA      *nfa.NFA
-	reverseNFA      *nfa.NFA
-	reverseDFA      *lazy.DFA
-	forwardDFA      *lazy.DFA
-	prefilter       prefilter.Prefilter
-	pikevms         *pikeVMPool // NFA fallback; a search takes its own PikeVM from the pool
-	innerLen        int         // Length of the inner literal for calculating positions
-	universalPrefix bool        // True if prefix is .* (matches everything from start)
-	universalSuffix bool        // True if suffix ends with .* (matches everything to end)
-	universalDotall bool        // True if both universal dots also match newlines (?s)
-	startAnchored   bool        // True if prefix only contains start anchors (^, ^+, etc.)
-	fwdCachePool    sync.Pool
-	revCachePool    sync.Pool
+	forwardNFA           *nfa.NFA
+	reverseNFA           *nfa.NFA
+	reverseDFA           *lazy.DFA
+	forwardDFA           *lazy.DFA
+	prefilter            prefilter.Prefilter
+	pikevms              *pikeVMPool // NFA fallback; a search takes its own PikeVM from the pool
+	innerLen             int         // Length of the inner literal for calculating positions
+	universalPrefix      bool        // True if prefix is .* or .+ (matches everything from start)
+	universalPrefixEmpty bool        // True if the universal prefix also matches the empty string (.* or empty)
+	universalSuffix      bool        // True if suffix ends with .* or .+ (matches everything to end)
+	universalDotall      bool        // True if both universal dots are dotall .* (match spans whole input)
+	startAnchored        bool        // True if prefix only contains start anchors (^, ^+, etc.)
+	fwdCachePool         sync.Pool
+	revCachePool         sync.Pool
 }
 
 // NewReverseInnerSearcher creates a reverse inner searcher using AST splitting.
@@ -260,6 +278,7 @@ func NewReverseInnerSearcher(
 	// A dot/class/literal with LookInvalidUTF8 loses its guard in the reverse
 	// NFA; a universal .* / .+ prefix is unaffected, anything else is rejected.
 	universalPrefix := isUniversalMatch(innerInfo.PrefixAST)
+	universalPrefixEmpty := isUniversalPrefixEmpty(innerInfo.PrefixAST)
 	if hasUnsafeLookInvalidUTF8(innerInfo.PrefixAST) {
 		return nil, ErrUnsafeReverseLook
 	}
@@ -303,22 +322,23 @@ func NewReverseInnerSearcher(
 	//   - universalPrefix: .* prefix means match always starts at 0
 	//   - universalSuffix: .* suffix means match always ends at len(haystack)
 	universalSuffix := endsWithUniversalMatch(innerInfo.SuffixAST)
-	universalDotall := isDotallUniversal(innerInfo.PrefixAST) && endsWithDotallUniversal(innerInfo.SuffixAST)
+	universalDotall := isDotallStar(innerInfo.PrefixAST) && endsWithDotallStar(innerInfo.SuffixAST)
 	// Check if prefix is only start anchors (^, ^+, etc.) - trivially matches at position 0
 	startAnchored := isStartAnchorOnly(innerInfo.PrefixAST)
 
 	s := &ReverseInnerSearcher{
-		forwardNFA:      suffixNFA,
-		reverseNFA:      reverseNFA,
-		reverseDFA:      reverseDFA,
-		forwardDFA:      forwardDFA,
-		prefilter:       pre,
-		pikevms:         newPikeVMPool(fullNFA), // NFA fallback uses the full pattern
-		innerLen:        innerLen,
-		universalPrefix: universalPrefix,
-		universalSuffix: universalSuffix,
-		universalDotall: universalDotall,
-		startAnchored:   startAnchored,
+		forwardNFA:           suffixNFA,
+		reverseNFA:           reverseNFA,
+		reverseDFA:           reverseDFA,
+		forwardDFA:           forwardDFA,
+		prefilter:            pre,
+		pikevms:              newPikeVMPool(fullNFA), // NFA fallback uses the full pattern
+		innerLen:             innerLen,
+		universalPrefix:      universalPrefix,
+		universalPrefixEmpty: universalPrefixEmpty,
+		universalSuffix:      universalSuffix,
+		universalDotall:      universalDotall,
+		startAnchored:        startAnchored,
 	}
 	s.fwdCachePool = sync.Pool{
 		New: func() any { return s.forwardDFA.NewCache() },
@@ -508,11 +528,12 @@ func (s *ReverseInnerSearcher) IsMatch(haystack []byte) bool {
 		//
 		// Step 1: Check if prefix matches (reverse DFA with anti-quadratic guard)
 		// Special cases for pos=0:
-		//   - universalPrefix (.*): trivially matches empty prefix
+		//   - universalPrefixEmpty (.*): trivially matches empty prefix
 		//   - startAnchored (^, ^+): trivially matches at position 0
+		// .+ is universal but requires at least one rune before the inner literal.
 		prefixMatches := false
-		if pos == 0 && (s.universalPrefix || s.startAnchored) {
-			// Universal prefix (.*) or start anchor (^) matches at position 0
+		if pos == 0 && (s.universalPrefixEmpty || s.startAnchored) {
+			// Universal star prefix (.*) or start anchor (^) matches at position 0
 			prefixMatches = true
 		} else if pos > 0 {
 			// Use SearchReverseLimited for anti-quadratic protection

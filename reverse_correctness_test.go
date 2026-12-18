@@ -46,6 +46,29 @@ func TestReverseWordBoundaryGenericDFA(t *testing.T) {
 	}
 }
 
+// TestReverseInnerUniversalPlusRequiresNonEmpty covers the dotall universal
+// shortcuts in ReverseInner: .+ requires at least one prefix/suffix rune, and
+// a trailing .+ is not optional. The shortcuts must not turn a missing side
+// into a match or report the whole input for FindAll.
+func TestReverseInnerUniversalPlusRequiresNonEmpty(t *testing.T) {
+	patterns := []string{
+		`(?s).+inner.+`, `.+inner.+`,
+		`(?s).+inner.*`, `.+inner.*`,
+		`(?s).*inner.+`, `.*inner.+`,
+		`(?s).*inner.*`, `.*inner.*`,
+	}
+	inputs := []string{
+		"", "inner", "innerY", "Xinner", "XinnerY", "XXinnerYY",
+		"a\ninner\nb", "inner\nX", "X\ninner", "zXinnerYz", "innerXinnerY",
+		"\xffinner", "Xinner\xff", "\xef\xbd\xbdinner",
+	}
+	for _, pattern := range patterns {
+		for _, input := range inputs {
+			compareReverseWithStdlib(t, pattern, input)
+		}
+	}
+}
+
 // TestReverseLookInvalidUTF8Differential checks that LookInvalidUTF8 is not
 // lost in reverse paths: valid runes ending in a continuation byte must not be
 // split into a fake U+FFFD, while orphan/truncated bytes must still match a
