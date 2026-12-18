@@ -451,8 +451,8 @@ func (s *ReverseInnerSearcher) evaluateCandidate(
 	return matchStart, pos + matchEndRel, candidateOK
 }
 
-func (s *ReverseInnerSearcher) pikeVMFind(haystack []byte, at int) *Match {
-	start, end, found := s.pikevms.searchAt(haystack, at)
+func (s *ReverseInnerSearcher) pikeVMFind(haystack []byte) *Match {
+	start, end, found := s.pikevms.searchAt(haystack, 0)
 	if !found {
 		return nil
 	}
@@ -509,19 +509,26 @@ func (s *ReverseInnerSearcher) Find(haystack []byte) *Match {
 		}
 		sawCandidate = true
 
+		// A second greedy-prefix candidate may share the same start; scanning
+		// each candidate's prefix again would be quadratic. Delegate the rest
+		// to the linear PikeVM fallback.
+		if bestStart >= 0 {
+			return s.pikeVMFind(haystack)
+		}
+
 		// QUADRATIC BEHAVIOR DETECTION (from rust-regex):
 		// If the new candidate starts before the end of last forward scan,
 		// we have overlapping candidates which causes O(n^2) behavior.
 		// Fall back to PikeVM which is O(n) in this case.
 		if pos < minPreStart {
 			// Quadratic behavior detected - use PikeVM fallback
-			return s.pikeVMFind(haystack, 0)
+			return s.pikeVMFind(haystack)
 		}
 
 		matchStart, matchEnd, status := s.evaluateCandidate(revCache, fwdCache, haystack, 0, pos, minMatchStart)
 		if status == candidateQuadratic {
 			// Reverse scan hit the anti-quadratic guard - fall back to PikeVM
-			return s.pikeVMFind(haystack, 0)
+			return s.pikeVMFind(haystack)
 		}
 		if status != candidateOK {
 			if status == candidateSuffixFailed {
@@ -557,7 +564,7 @@ func (s *ReverseInnerSearcher) Find(haystack []byte) *Match {
 	}
 
 	// Fallback: use PikeVM if no DFA match found
-	return s.pikeVMFind(haystack, 0)
+	return s.pikeVMFind(haystack)
 }
 
 // IsMatch checks if the pattern matches using inner prefilter + bidirectional DFA.
@@ -696,6 +703,13 @@ func (s *ReverseInnerSearcher) findIndicesAtImpl(haystack []byte, at int, fwdCac
 			break
 		}
 		sawCandidate = true
+
+		// A second greedy-prefix candidate may share the same start; scanning
+		// each candidate's prefix again would be quadratic. Delegate the rest
+		// to the linear PikeVM fallback.
+		if bestStart >= 0 {
+			return s.pikevms.searchAt(haystack, at)
+		}
 
 		matchStart, matchEnd, status := s.evaluateCandidate(revCache, fwdCache, haystack, at, pos, minMatchStart)
 		if status == candidateQuadratic {

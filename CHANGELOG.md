@@ -70,7 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `"ERROR123 and ERROR456"` split into two matches instead of `[0 21]`.
   Nullable prefixes (including composite `.*x?`) now match the empty prefix at
   `pos == at`, and greedy prefixes prefer the later inner-literal candidate
-  with the same start (universal suffixes still early-return)
+  with the same start (universal suffixes still early-return; a second
+  greedy-prefix candidate delegates to PikeVM to keep scaling linear)
 - **`Longest` ignored by reverse strategies**: `(?U).*foo.*` after `Longest()`
   returned `[0 3]` on `"foobar"` instead of `[0 6]`, and `(?m)(?U)^.*\.php`
   was similarly short. Reverse strategies now route `Longest` searches to the
