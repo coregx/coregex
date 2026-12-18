@@ -64,6 +64,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for `.*error.*` on no-match input scanned the whole input with PikeVM
   (0.7 ms -> seconds on 6 MB). It now returns no match directly when the inner
   literal set is complete; partial literal sets still fall back
+- **`ReverseInner` missed matches at the search boundary and picked the wrong
+  greedy prefix candidate**: `.*foo.*` on `"foo\nafoo"` returned only `[4 8]`,
+  `.*(?:x)?foo.*` failed `Match` on `"foo"`, and `.*ERROR[0-9]+` on
+  `"ERROR123 and ERROR456"` split into two matches instead of `[0 21]`.
+  Nullable prefixes (including composite `.*x?`) now match the empty prefix at
+  `pos == at`, and greedy prefixes prefer the later inner-literal candidate
+  with the same start (universal suffixes still early-return)
 - **`Longest` ignored by reverse strategies**: `(?U).*foo.*` after `Longest()`
   returned `[0 3]` on `"foobar"` instead of `[0 6]`, and `(?m)(?U)^.*\.php`
   was similarly short. Reverse strategies now route `Longest` searches to the

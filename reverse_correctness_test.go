@@ -69,6 +69,42 @@ func TestReverseInnerUniversalPlusRequiresNonEmpty(t *testing.T) {
 	}
 }
 
+// TestReverseInnerEmptyPrefixBoundary covers an inner literal at the start of
+// the search window: a nullable prefix must match an empty prefix at pos==at,
+// including composite prefixes like .*x?.
+func TestReverseInnerEmptyPrefixBoundary(t *testing.T) {
+	cases := []struct{ pattern, input string }{
+		{`.*foo.*`, "foo"},
+		{`.*foo.*`, "foo\nafoo"},
+		{`.*foo.*`, "a foo b"},
+		{`.*foo.*`, "xfoo bar"},
+		{`.*(?:x)?foo.*`, "foo"},
+		{`.*(?:x)?foo.*`, "foo\nafoo"},
+		{`.*(?:x)?foo.*`, "xfoo"},
+		{`.*(?:x)?foo.*`, "x foo"},
+		{`.*foo.*`, "foo\nfoofoo"},
+		{`.*ERROR[0-9]+`, "ERROR123 and ERROR456"},
+		{`.+ERROR[0-9]+`, "xERROR1 and ERROR2"},
+		{`.*?ERROR[0-9]+`, "ERROR123 and ERROR456"},
+		{`[a-z]+ERROR[0-9]+`, "xERROR1 and ERROR2"},
+	}
+	for _, c := range cases {
+		compareReverseWithStdlib(t, c.pattern, c.input)
+
+		std := regexp.MustCompile(c.pattern)
+		re := MustCompile(c.pattern)
+		if got, want := re.FindStringSubmatchIndex(c.input), std.FindStringSubmatchIndex(c.input); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("pattern %q, input %q: FindStringSubmatchIndex = %v, stdlib = %v", c.pattern, c.input, got, want)
+		}
+		if got, want := re.FindAllStringSubmatchIndex(c.input, -1), std.FindAllStringSubmatchIndex(c.input, -1); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("pattern %q, input %q: FindAllStringSubmatchIndex = %v, stdlib = %v", c.pattern, c.input, got, want)
+		}
+		if got, want := re.Split(c.input, -1), std.Split(c.input, -1); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("pattern %q, input %q: Split = %q, stdlib = %q", c.pattern, c.input, got, want)
+		}
+	}
+}
+
 // TestReverseCoveringClassRepetitionDifferential checks byte-complete class
 // repetitions (and adjacent universal dots) against stdlib on valid, invalid
 // and multiline inputs.
