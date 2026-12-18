@@ -219,6 +219,12 @@ func TestWordBoundaryVsStdlib(t *testing.T) {
 			"word!",
 			"",
 		}},
+		{`\bword$`, []string{
+			"word",
+			"a word",
+			"word!",
+			"sword",
+		}},
 
 		// Multiple word boundaries
 		{`\bthe\b.*\bcat\b`, []string{
