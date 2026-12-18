@@ -9,6 +9,7 @@ import (
 	"errors"
 	"regexp/syntax"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/coregx/coregex/dfa/lazy"
 	"github.com/coregx/coregex/literal"
@@ -52,21 +53,60 @@ func prefixMatchesEmptyEverywhere(re *syntax.Regexp) bool {
 	return !hasZeroWidthAssertion(re) && canMatchEmpty(re)
 }
 
-// isPrefixGreedy reports whether the leading wildcard of the prefix is greedy.
-// For greedy prefixes a later inner-literal candidate with the same match start
-// consumes more prefix and is preferred by leftmost-first semantics.
-func isPrefixGreedy(re *syntax.Regexp) bool {
+// isPrefixGreedy reports whether the leading wildcard of the prefix can
+// consume a later inner-literal candidate, so leftmost-first semantics prefer
+// the later candidate when the match start is unchanged. Dot wildcards always
+// qualify; a character-class repeat qualifies only when its class can match
+// every rune of some inner literal (e.g. [a-z0-9]+ with inner "a"; email/URI
+// classes exclude "@" and ":" and stay on the first-candidate fast path).
+func isPrefixGreedy(re *syntax.Regexp, lits *literal.Seq) bool {
 	re = unwrapCaptures(re)
 	for re != nil && re.Op == syntax.OpConcat && len(re.Sub) > 0 {
 		re = unwrapCaptures(re.Sub[0])
 	}
-	if re == nil {
+	if re == nil || (re.Op != syntax.OpStar && re.Op != syntax.OpPlus) ||
+		len(re.Sub) != 1 || re.Flags&syntax.NonGreedy != 0 {
 		return false
 	}
-	if (re.Op == syntax.OpStar || re.Op == syntax.OpPlus) && len(re.Sub) == 1 {
-		sub := unwrapCaptures(re.Sub[0])
-		if sub != nil && (sub.Op == syntax.OpAnyChar || sub.Op == syntax.OpAnyCharNotNL) {
-			return re.Flags&syntax.NonGreedy == 0
+	sub := unwrapCaptures(re.Sub[0])
+	if sub == nil {
+		return false
+	}
+	switch sub.Op {
+	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+		return true
+	case syntax.OpCharClass:
+		return classOverlapsLiterals(sub, lits)
+	}
+	return false
+}
+
+// classOverlapsLiterals reports whether the class can consume every rune of
+// at least one inner literal variant. Invalid literal bytes are treated as
+// overlapping to stay conservative.
+func classOverlapsLiterals(class *syntax.Regexp, lits *literal.Seq) bool {
+	if lits == nil || lits.IsEmpty() {
+		return true
+	}
+	for i := 0; i < lits.Len(); i++ {
+		b := lits.Get(i).Bytes
+		if len(b) == 0 {
+			continue
+		}
+		allCovered := true
+		for len(b) > 0 {
+			r, w := utf8.DecodeRune(b)
+			if r == utf8.RuneError && w == 1 {
+				return true
+			}
+			if !classContainsRune(class.Rune, r) {
+				allCovered = false
+				break
+			}
+			b = b[w:]
+		}
+		if allCovered {
+			return true
 		}
 	}
 	return false
@@ -308,7 +348,7 @@ func NewReverseInnerSearcher(
 	// NFA; a universal .* / .+ prefix is unaffected, anything else is rejected.
 	universalPrefix := isUniversalMatch(innerInfo.PrefixAST)
 	prefixCanBeEmpty := prefixMatchesEmptyEverywhere(innerInfo.PrefixAST)
-	prefixGreedy := isPrefixGreedy(innerInfo.PrefixAST)
+	prefixGreedy := isPrefixGreedy(innerInfo.PrefixAST, innerInfo.Literals)
 	if hasUnsafeLookInvalidUTF8(innerInfo.PrefixAST) {
 		return nil, ErrUnsafeReverseLook
 	}

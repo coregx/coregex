@@ -69,9 +69,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.*(?:x)?foo.*` failed `Match` on `"foo"`, and `.*ERROR[0-9]+` on
   `"ERROR123 and ERROR456"` split into two matches instead of `[0 21]`.
   Nullable prefixes (including composite `.*x?`) now match the empty prefix at
-  `pos == at`, and greedy dot prefixes prefer the later inner-literal candidate
-  with the same start (universal suffixes still early-return; a second
-  greedy-prefix candidate delegates to PikeVM to keep scaling linear)
+  `pos == at`, and greedy wildcards whose language can overlap inner literals
+  (dot wildcards and classes like `[a-z0-9]+` with inner `a`) prefer the later
+  inner-literal candidate with the same start; disjoint class prefixes such as
+  email/URI keep the first-candidate fast path, universal suffixes still
+  early-return, and a second greedy candidate delegates to PikeVM to keep
+  scaling linear
 - **`Longest` ignored by reverse strategies**: `(?U).*foo.*` after `Longest()`
   returned `[0 3]` on `"foobar"` instead of `[0 6]`, and `(?m)(?U)^.*\.php`
   was similarly short. Reverse strategies now route `Longest` searches to the

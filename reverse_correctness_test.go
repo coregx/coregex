@@ -87,6 +87,11 @@ func TestReverseInnerEmptyPrefixBoundary(t *testing.T) {
 		{`.+ERROR[0-9]+`, "xERROR1 and ERROR2"},
 		{`.*?ERROR[0-9]+`, "ERROR123 and ERROR456"},
 		{`[a-z]+ERROR[0-9]+`, "xERROR1 and ERROR2"},
+		{`[a-z0-9]+a[0-9]*`, "aaa"},
+		{`[a-z0-9]+a[0-9]*`, "aaaa"},
+		{`[a-z0-9]+a[0-9]*`, "aa1a2"},
+		{`[a-z0-9]+a[0-9]*`, "xxa1a2a3"},
+		{`[a-z0-9]+a[0-9]*`, "a"},
 	}
 	for _, c := range cases {
 		compareReverseWithStdlib(t, c.pattern, c.input)
