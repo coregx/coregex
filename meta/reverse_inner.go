@@ -63,8 +63,11 @@ func isPrefixGreedy(re *syntax.Regexp) bool {
 	if re == nil {
 		return false
 	}
-	if re.Op == syntax.OpStar || re.Op == syntax.OpPlus {
-		return re.Flags&syntax.NonGreedy == 0
+	if (re.Op == syntax.OpStar || re.Op == syntax.OpPlus) && len(re.Sub) == 1 {
+		sub := unwrapCaptures(re.Sub[0])
+		if sub != nil && (sub.Op == syntax.OpAnyChar || sub.Op == syntax.OpAnyCharNotNL) {
+			return re.Flags&syntax.NonGreedy == 0
+		}
 	}
 	return false
 }
