@@ -1,8 +1,8 @@
 module github.com/coregx/coregex
 
-go 1.27.1
+go 1.27.0
 
 require (
 	github.com/coregx/ahocorasick v0.3.1
-	golang.org/x/sys v0.49.0
+	golang.org/x/sys v0.51.0
 )
