@@ -13,11 +13,12 @@ type Builder struct {
 	nfa *nfa.NFA
 
 	// Working state for DFS during one-pass check
-	seen        *sparse.SparseSet // visited NFA states during epsilon closure
-	stack       []stackEntry      // DFS stack
-	matched     bool              // true if we've reached a match state in current closure
-	matchMask   uint32            // slot mask accumulated to reach match state
-	fffdTargets []closureEntry    // NFA states behind LookInvalidUTF8 (for FFFD fallback)
+	seen                *sparse.SparseSet // visited NFA states during epsilon closure
+	stack               []stackEntry      // DFS stack
+	matched             bool              // true if we've reached a match state in current closure
+	matchMask           uint32            // slot mask accumulated to reach match state
+	fffdTargets         []closureEntry    // NFA states behind LookInvalidUTF8 (for FFFD fallback)
+	hasMatchBeforeTrans bool              // true if any byte transition follows a match in DFS order
 
 	// DFA state being built
 	numStates  int                     // number of DFA states created
@@ -68,11 +69,14 @@ func Build(n *nfa.NFA) (*DFA, error) {
 	b.stride = nextPowerOf2(alphabetLen)
 	b.stride2 = log2(b.stride)
 
-	// Allocate transition table (will grow as we add states)
-	b.table = make([]Transition, 0, 64*b.stride)
-	b.matchFlags = make([]bool, 0, 64)
+	// Allocate transition table and reserve StateID(0) for DeadState so
+	// transitions returning to startState (StateID(1)) never appear dead.
+	b.table = make([]Transition, b.stride, 64*b.stride)
+	b.numStates = 1
+	b.matchFlags = make([]bool, 1, 64)
+	b.matchSlots = make([]uint32, 1, 64)
 
-	// Build DFA starting from anchored start state
+	// Build DFA starting from anchored start state (gets StateID(1))
 	startNFA := n.StartAnchored()
 	startDFA, err := b.buildState(startNFA)
 	if err != nil {
@@ -81,21 +85,22 @@ func Build(n *nfa.NFA) (*DFA, error) {
 
 	// Create DFA
 	dfa := &DFA{
-		numCaptures: n.CaptureCount(),
-		table:       b.table,
-		classes:     classes,
-		alphabetLen: alphabetLen,
-		stride:      b.stride,
-		stride2:     b.stride2,
-		startState:  startDFA,
-		matchStates: b.matchFlags,
-		matchSlots:  b.matchSlots,
-		stateCount:  b.numStates,
+		numCaptures:         n.CaptureCount(),
+		table:               b.table,
+		classes:             classes,
+		alphabetLen:         alphabetLen,
+		stride:              b.stride,
+		stride2:             b.stride2,
+		startState:          startDFA,
+		matchStates:         b.matchFlags,
+		matchSlots:          b.matchSlots,
+		stateCount:          b.numStates,
+		hasMatchBeforeTrans: b.hasMatchBeforeTrans,
 	}
 
 	// Find minimum match state ID for fast detection
 	dfa.minMatchID = StateID(conv.IntToUint32(len(dfa.matchStates)))
-	for i := len(dfa.matchStates) - 1; i >= 0; i-- {
+	for i := 1; i < len(dfa.matchStates); i++ {
 		if dfa.matchStates[i] {
 			dfa.minMatchID = StateID(conv.IntToUint32(i))
 			break
@@ -159,6 +164,8 @@ type closureEntry struct {
 // epsilonClosureOnePass computes epsilon closure while checking one-pass property.
 // Returns (closure entries with slots, isMatch, error).
 // If isMatch is true, b.matchMask contains the slot mask to apply at match.
+//
+//nolint:gocognit,cyclop // complexity inherent to one-pass epsilon closure
 func (b *Builder) epsilonClosureOnePass(root nfa.StateID) ([]closureEntry, bool, error) {
 	b.seen.Clear()
 	b.matched = false
@@ -190,6 +197,11 @@ func (b *Builder) epsilonClosureOnePass(root nfa.StateID) ([]closureEntry, bool,
 		}
 
 		switch state.Kind() {
+		case nfa.StateByteRange, nfa.StateSparse:
+			if b.matched {
+				b.hasMatchBeforeTrans = true
+			}
+
 		case nfa.StateMatch:
 			// Check for multiple match paths
 			if b.matched {
@@ -201,50 +213,68 @@ func (b *Builder) epsilonClosureOnePass(root nfa.StateID) ([]closureEntry, bool,
 			b.matchMask = slots
 
 		case nfa.StateSplit:
-			// Follow both epsilon paths
+			// Push right first, then left, so LIFO pop visits left before right
+			// (leftmost-first priority order).
 			left, right := state.Split()
-			if err := b.stackPush(left, slots); err != nil {
-				return nil, false, err
+			if right != nfa.InvalidState {
+				if err := b.stackPush(right, slots); err != nil {
+					return nil, false, err
+				}
 			}
-			if err := b.stackPush(right, slots); err != nil {
-				return nil, false, err
+			if left != nfa.InvalidState {
+				if err := b.stackPush(left, slots); err != nil {
+					return nil, false, err
+				}
 			}
 
 		case nfa.StateEpsilon:
 			// Follow epsilon transition
-			next := state.Epsilon()
-			if err := b.stackPush(next, slots); err != nil {
-				return nil, false, err
+			if next := state.Epsilon(); next != nfa.InvalidState {
+				if err := b.stackPush(next, slots); err != nil {
+					return nil, false, err
+				}
 			}
 
 		case nfa.StateCapture:
-			// Update slot mask and follow next
+			// Update slot mask for explicit groups [1..15] (group 0 is always
+			// [0, matchEnd] for anchored one-pass search) and guard against
+			// uint32 overflow on arbitrary builder capture indices.
 			idx, isStart, next := state.Capture()
-			slotIdx := idx * 2
-			if !isStart {
-				slotIdx++
-			}
-			if slotIdx < 32 {
+			if idx >= 1 && uint64(idx) < 16 {
+				slotIdx := idx * 2
+				if !isStart {
+					slotIdx++
+				}
 				slots |= (1 << slotIdx)
 			}
-			if err := b.stackPush(next, slots); err != nil {
-				return nil, false, err
+			if next != nfa.InvalidState {
+				if err := b.stackPush(next, slots); err != nil {
+					return nil, false, err
+				}
 			}
+
+		case nfa.StateRuneAny, nfa.StateRuneAnyNotNL:
+			// Multi-byte rune states are not modeled by byte-class one-pass transitions.
+			return nil, false, ErrNotOnePass
 
 		case nfa.StateLook:
 			look, next := state.Look()
+			if next == nfa.InvalidState {
+				continue
+			}
 			if look == nfa.LookInvalidUTF8 {
 				// Don't follow as epsilon — it would create byte-range
 				// overlap with multi-byte UTF-8 transitions. Record the
 				// target; buildTransitions fills dead byte classes ≥ 0x80
 				// with conditional FFFD transitions checked at runtime.
-				if next != nfa.InvalidState {
-					b.fffdTargets = append(b.fffdTargets, closureEntry{next, slots})
+				if b.matched {
+					b.hasMatchBeforeTrans = true
 				}
-			} else if next != nfa.InvalidState {
-				if err := b.stackPush(next, slots); err != nil {
-					return nil, false, err
-				}
+				b.fffdTargets = append(b.fffdTargets, closureEntry{next, slots})
+				continue
+			}
+			if err := b.stackPush(next, slots); err != nil {
+				return nil, false, err
 			}
 		}
 	}
@@ -279,7 +309,7 @@ type transInfo struct {
 // (entry.slots), not from the target state. These slots represent capture
 // positions that should be recorded BEFORE consuming the byte.
 //
-//nolint:gocognit,cyclop // complexity inherent to DFA construction algorithm
+//nolint:gocognit,gocyclo,cyclop // complexity inherent to DFA construction algorithm
 func (b *Builder) buildTransitions(tableIdx int, closure []closureEntry) error {
 	// Track which byte classes have transitions
 	// Key: byte class, Value: target NFA state + source slots
@@ -297,15 +327,10 @@ func (b *Builder) buildTransitions(tableIdx int, closure []closureEntry) error {
 			// Use int to avoid overflow when hi=255 (byte wraps to 0)
 			for by := int(lo); by <= int(hi); by++ {
 				class := b.nfa.ByteClasses().Get(byte(by))
-				// Check for conflict
+				// Check for conflict (different target state or conflicting capture slots)
 				if existing, ok := byteTransitions[class]; ok {
-					if existing.targetNFA != next {
+					if existing.targetNFA != next || existing.slots != entry.slots {
 						return ErrNotOnePass
-					}
-					// Merge source slots (multiple paths to same transition)
-					byteTransitions[class] = transInfo{
-						targetNFA: next,
-						slots:     existing.slots | entry.slots,
 					}
 				} else {
 					byteTransitions[class] = transInfo{
@@ -320,14 +345,10 @@ func (b *Builder) buildTransitions(tableIdx int, closure []closureEntry) error {
 				// Use int to avoid overflow when trans.Hi=255 (byte wraps to 0)
 				for by := int(trans.Lo); by <= int(trans.Hi); by++ {
 					class := b.nfa.ByteClasses().Get(byte(by))
-					// Check for conflict
+					// Check for conflict (different target state or conflicting capture slots)
 					if existing, ok := byteTransitions[class]; ok {
-						if existing.targetNFA != trans.Next {
+						if existing.targetNFA != trans.Next || existing.slots != entry.slots {
 							return ErrNotOnePass
-						}
-						byteTransitions[class] = transInfo{
-							targetNFA: trans.Next,
-							slots:     existing.slots | entry.slots,
 						}
 					} else {
 						byteTransitions[class] = transInfo{

@@ -7,6 +7,8 @@ package meta
 import (
 	"sync/atomic"
 	"unicode/utf8"
+
+	"github.com/coregx/coregex/nfa"
 )
 
 // advanceAfterEmpty returns the next position after an empty match.
@@ -20,25 +22,76 @@ func advanceAfterEmpty(b []byte, pos int) int {
 	return pos + 1
 }
 
+func ensureSubmatchSlots(dst []int, n int) []int {
+	if cap(dst) >= n {
+		return dst[:n]
+	}
+	return make([]int, n)
+}
+
+func (e *Engine) submatchPikeVM(state *SearchState) *nfa.PikeVM {
+	if e.skipPikeVMSafe {
+		return e.skipPikeVM(state)
+	}
+	return state.pikevm
+}
+
+func (e *Engine) submatchBTState(state *SearchState) *nfa.BacktrackerState {
+	if state.backtracker == nil {
+		state.backtracker = nfa.NewBacktrackerState()
+	}
+	return state.backtracker
+}
+
+func (e *Engine) submatchSkipAhead() nfa.SkipAhead {
+	if e.skipPikeVMSafe {
+		return e.prefilter
+	}
+	return nil
+}
+
+// FindSubmatchIndexInto finds the first match with capture group positions,
+// writing flat offsets [start0, end0, start1, end1, ...] into dst.
+//
+// Returns a slice of length 2*NumCaptures() on match (reusing dst if capacity
+// suffices), or nil if no match is found. Unmatched groups have -1, -1.
+func (e *Engine) FindSubmatchIndexInto(haystack []byte, dst []int) []int {
+	return e.FindSubmatchAtInto(haystack, 0, dst)
+}
+
+// FindSubmatchAtInto finds the first match with capture group positions
+// starting from 'at', writing flat offsets into dst.
+// Returns nil if no match is found.
+func (e *Engine) FindSubmatchAtInto(haystack []byte, at int, dst []int) []int {
+	if at < 0 || at > len(haystack) {
+		return nil
+	}
+
+	// Fast path for certified exact fixed-length literal with no explicit captures:
+	// skip SearchState acquisition and PikeVM entirely.
+	if !e.longest && e.exactLiteralSubmatch && e.nfa.CaptureCount() <= 1 {
+		pos := e.prefilter.Find(haystack, at)
+		if pos == -1 {
+			return nil
+		}
+		atomic.AddUint64(&e.stats.PrefilterHits, 1)
+		out := ensureSubmatchSlots(dst, 2)
+		out[0] = pos
+		out[1] = pos + e.prefilter.LiteralLen()
+		return out
+	}
+
+	state := e.getSearchState()
+	defer e.putSearchState(state)
+
+	return e.findSubmatchAtIntoWithState(haystack, at, dst, state)
+}
+
 // FindSubmatch returns the first match with capture group information.
 // Returns nil if no match is found.
 //
 // Group 0 is always the entire match. Groups 1+ are explicit capture groups.
 // Unmatched optional groups will have nil values.
-//
-// When a one-pass DFA is available (for anchored patterns), this method
-// is 10-20x faster than PikeVM for capture group extraction.
-//
-// Example:
-//
-//	engine, _ := meta.Compile(`(\w+)@(\w+)\.(\w+)`)
-//	match := engine.FindSubmatch([]byte("user@example.com"))
-//	if match != nil {
-//	    fmt.Println(match.Group(0)) // "user@example.com"
-//	    fmt.Println(match.Group(1)) // "user"
-//	    fmt.Println(match.Group(2)) // "example"
-//	    fmt.Println(match.Group(3)) // "com"
-//	}
 func (e *Engine) FindSubmatch(haystack []byte) *MatchWithCaptures {
 	return e.FindSubmatchAt(haystack, 0)
 }
@@ -47,114 +100,257 @@ func (e *Engine) FindSubmatch(haystack []byte) *MatchWithCaptures {
 // starting from position 'at' in the haystack.
 // Returns nil if no match is found.
 //
-// This method is used by ReplaceAll* operations to correctly handle anchors like ^.
-// Unlike FindSubmatch, it takes the FULL haystack and a starting position.
 // Thread-safe: uses pooled state for both OnePass cache and PikeVM.
-//
-// Two-phase search (Rust-style optimization):
-//
-//	Phase 1: DFA/strategy finds match boundaries [start, end] — O(n) fast scan
-//	Phase 2: PikeVM extracts captures within [start, end] — O(match_len)
-//
-// This reduces PikeVM work from O(remaining_haystack) to O(match_len) per match.
-// For 50K matches on 10MB input: ~400x less PikeVM work.
 func (e *Engine) FindSubmatchAt(haystack []byte, at int) *MatchWithCaptures {
-	if at > len(haystack) {
+	slots := e.FindSubmatchAtInto(haystack, at, nil)
+	if slots == nil {
+		return nil
+	}
+	return NewMatchWithFlatSlots(haystack, slots)
+}
+
+// findSubmatchAtIntoWithState writes flat capture slots into dst reusing state.
+//
+//nolint:cyclop // Strategy-gated fast paths with defensive fallbacks
+func (e *Engine) findSubmatchAtIntoWithState(haystack []byte, at int, dst []int, state *SearchState) []int {
+	if at < 0 || at > len(haystack) {
 		return nil
 	}
 
-	// Get pooled state for thread-safe access
-	state := e.getSearchState()
-	defer e.putSearchState(state)
-
-	return e.findSubmatchAtWithState(haystack, at, state)
-}
-
-// findSubmatchAtWithState is the state-reusing internal version of FindSubmatchAt.
-// Used by FindAllSubmatch to avoid per-match sync.Pool get/put overhead.
-func (e *Engine) findSubmatchAtWithState(haystack []byte, at int, state *SearchState) *MatchWithCaptures {
-	// For position 0, try OnePass DFA if available (10-20x faster for anchored patterns).
-	// OnePass handles captures natively — no need for two-phase search.
-	if at == 0 && e.onepass != nil && state.onepassCache != nil {
-		atomic.AddUint64(&e.stats.OnePassSearches, 1)
-		slots := e.onepass.Search(haystack, state.onepassCache)
-		if slots != nil {
-			captures := slotsToCaptures(slots)
-			return NewMatchWithCaptures(haystack, captures)
-		}
-		// OnePass failed — fall through to two-phase search
+	totalSlots := e.nfa.CaptureCount() * 2
+	if totalSlots < 2 {
+		totalSlots = 2
 	}
 
-	// Strategies that must bypass two-phase search and go directly to PikeVM:
-	//
-	// Thread-safety: UseDFA, UseBoth, UseDigitPrefilter access shared mutable state
-	// (e.dfa lazy DFA, e.pikevm) that is NOT safe for concurrent access.
-	// findSubmatchAtWithState is called with a pooled SearchState, but Phase 1
-	// dispatches to findIndicesDFAAt/findIndicesAdaptiveAt/findIndicesDigitPrefilterAt
-	// which use e.dfa and e.pikevm directly, causing data races.
-	//
-	// Performance: UseNFA Phase 1 uses the same PikeVM as Phase 2, so two-phase
-	// adds overhead without benefit.
-	//
-	// Safety: UseBoundedBacktracker's recursive implementation can overflow the
-	// stack on large inputs with deep UTF-8 NFA chains (386/macOS 250MB limit).
+	// Longest (POSIX) semantics require full PikeVM leftmost-longest matching.
+	if e.longest {
+		if e.isStartAnchored {
+			if at > 0 {
+				return nil
+			}
+			atomic.AddUint64(&e.stats.NFASearches, 1)
+			return state.pikevm.SearchCapturesInSpanInto(haystack, 0, len(haystack), dst)
+		}
+		atomic.AddUint64(&e.stats.NFASearches, 1)
+		return e.submatchPikeVM(state).SearchCapturesAtInto(haystack, at, dst)
+	}
+
+	// Start-anchored patterns (^...) can never match at at > 0.
+	if e.isStartAnchored && at > 0 {
+		return nil
+	}
+
+	// Certified exact fixed-length literal fast path (no anchors, complete prefilter).
+	if e.exactLiteralSubmatch {
+		pos := e.prefilter.Find(haystack, at)
+		if pos == -1 {
+			return nil
+		}
+		atomic.AddUint64(&e.stats.PrefilterHits, 1)
+		end := pos + e.prefilter.LiteralLen()
+		if e.nfa.CaptureCount() <= 1 {
+			out := ensureSubmatchSlots(dst, 2)
+			out[0] = pos
+			out[1] = end
+			return out
+		}
+		return e.extractCapturesInSpanInto(haystack, at, pos, end, totalSlots, dst, state)
+	}
+
+	// Position-0 OnePass DFA fast path for start-anchored patterns
+	// (guarded against non-leading assertions, lazy quantifiers, and match-before-transition states).
+	if at == 0 && e.onePassAtZeroSafe && state.onepassCache != nil {
+		atomic.AddUint64(&e.stats.OnePassSearches, 1)
+		slots, definitive := e.onepass.SearchPrefix(haystack, state.onepassCache)
+		if slots != nil && len(slots) == totalSlots {
+			out := ensureSubmatchSlots(dst, totalSlots)
+			copy(out, slots)
+			return out
+		}
+		if definitive {
+			return nil
+		}
+		// Partial greedy branch failed after visiting an earlier match state —
+		// fall through to backtracker/PikeVM to recover the earlier match.
+	}
+
+	// Start-anchored patterns: search anchored at position 0 only (never scan pos 1..N).
+	if e.isStartAnchored {
+		if e.captureBT != nil {
+			if slots, handled := e.captureBT.SearchCapturesInSpanInto(
+				haystack, 0, len(haystack), dst, e.submatchBTState(state),
+			); handled {
+				atomic.AddUint64(&e.stats.NFASearches, 1)
+				return slots
+			}
+		}
+		atomic.AddUint64(&e.stats.NFASearches, 1)
+		return state.pikevm.SearchCapturesInSpanInto(haystack, 0, len(haystack), dst)
+	}
+
+	// Strategies that go directly to capture BoundedBacktracker (within 256 KiB
+	// visited budget, with prefilter skip-ahead when certified safe) and fall
+	// back to SlotTable PikeVM for oversized inputs.
+	// UseTeddy / UseAhoCorasick are also routed here so truncated (>64B) or
+	// partially-covered multi-literal sets cannot return unverified submatch bounds.
 	switch e.strategy {
 	case UseBoundedBacktracker, UseNFA,
 		UseDFA, UseBoth, UseDigitPrefilter,
-		UseReverseAnchored:
-		atomic.AddUint64(&e.stats.NFASearches, 1)
-		nfaMatch := state.pikevm.SearchWithSlotTableCapturesAt(haystack, at)
-		if nfaMatch == nil {
-			return nil
+		UseReverseAnchored, UseTeddy, UseAhoCorasick:
+		if e.captureBT != nil {
+			if slots, handled := e.captureBT.SearchCapturesAtInto(
+				haystack, at, dst, e.submatchBTState(state), e.submatchSkipAhead(),
+			); handled {
+				atomic.AddUint64(&e.stats.NFASearches, 1)
+				return slots
+			}
 		}
-		return NewMatchWithCaptures(haystack, nfaMatch.Captures)
+		atomic.AddUint64(&e.stats.NFASearches, 1)
+		return e.submatchPikeVM(state).SearchCapturesAtInto(haystack, at, dst)
 	}
 
-	// Phase 1: Use DFA/strategy to find match boundaries.
-	// This is the fast O(n) scan that locates [start, end] without captures.
+	// Phase 1: Use strategy to find match boundaries [start, end].
 	start, end, found := e.findIndicesAtWithState(haystack, at, state)
 	if !found {
 		return nil
 	}
 
-	// Optimization: if only group 0 is needed (no sub-captures), skip PikeVM.
-	// The DFA result already provides exact [start, end] boundaries.
+	// Optimization: if only group 0 is needed (no explicit captures), skip Phase 2.
 	if e.nfa.CaptureCount() <= 1 {
-		captures := [][]int{{start, end}}
-		return NewMatchWithCaptures(haystack, captures)
+		out := ensureSubmatchSlots(dst, 2)
+		out[0] = start
+		out[1] = end
+		return out
 	}
 
-	// Phase 2: PikeVM extracts captures within the narrow [start, end] span.
-	// The full haystack is passed for lookbehind context (\b at span boundary),
-	// but PikeVM only processes bytes within [start, end].
-	atomic.AddUint64(&e.stats.NFASearches, 1)
-	nfaMatch := state.pikevm.SearchWithCapturesInSpan(haystack, start, end)
-	if nfaMatch == nil {
-		// Defensive fallback: DFA found a match but PikeVM disagrees.
-		nfaMatch = state.pikevm.SearchWithSlotTableCapturesAt(haystack, at)
-		if nfaMatch == nil {
-			return nil
-		}
-	}
-
-	return NewMatchWithCaptures(haystack, nfaMatch.Captures)
+	return e.extractCapturesInSpanInto(haystack, at, start, end, totalSlots, dst, state)
 }
 
-// slotsToCaptures converts flat slots [start0, end0, start1, end1, ...]
-// to nested captures [[start0, end0], [start1, end1], ...].
-func slotsToCaptures(slots []int) [][]int {
-	numCaptures := len(slots) / 2
-	captures := make([][]int, numCaptures)
-	for i := 0; i < numCaptures; i++ {
-		start := slots[i*2]
-		end := slots[i*2+1]
-		if start >= 0 && end >= 0 {
-			captures[i] = []int{start, end}
-		} else {
-			captures[i] = nil // Unmatched capture
+// extractCapturesInSpanInto extracts capture groups within a Phase-1 [start, end] span.
+// Tries guarded OnePass DFA first, then bounded capture backtracker, then
+// SlotTable PikeVM bounded to [start, end], with defensive fallback to full search.
+func (e *Engine) extractCapturesInSpanInto(
+	haystack []byte,
+	at, start, end, totalSlots int,
+	dst []int,
+	state *SearchState,
+) []int {
+	// Phase 2a: OnePass DFA on exact [start, end] span when certified safe.
+	if e.onePassSpanSafe && state.onepassCache != nil && start >= at && start <= end && end <= len(haystack) {
+		atomic.AddUint64(&e.stats.OnePassSearches, 1)
+		slots := e.onepass.Search(haystack[start:end], state.onepassCache)
+		if slots != nil && len(slots) == totalSlots && slots[0] == 0 && slots[1] == end-start {
+			out := ensureSubmatchSlots(dst, totalSlots)
+			for i, v := range slots {
+				if v >= 0 {
+					v += start
+				}
+				out[i] = v
+			}
+			return out
 		}
 	}
-	return captures
+
+	// Phase 2b: Bounded capture backtracker on [start, end] span.
+	if !e.longest && e.captureBT != nil {
+		if out, handled := e.captureBT.SearchCapturesInSpanInto(
+			haystack, start, end, dst, e.submatchBTState(state),
+		); handled {
+			atomic.AddUint64(&e.stats.NFASearches, 1)
+			if out != nil {
+				return out
+			}
+			// Defensive fallback: Phase 1 found a match but span extraction disagreed.
+			return e.submatchPikeVM(state).SearchCapturesAtInto(haystack, at, dst)
+		}
+	}
+
+	// Phase 2c: SlotTable PikeVM bounded to [start, end] (zero COW allocations).
+	atomic.AddUint64(&e.stats.NFASearches, 1)
+	out := state.pikevm.SearchCapturesInSpanInto(haystack, start, end, dst)
+	if out == nil {
+		// Defensive fallback: Phase 1 found a match but span extraction disagreed.
+		return e.submatchPikeVM(state).SearchCapturesAtInto(haystack, at, dst)
+	}
+	return out
+}
+
+// ForEachSubmatch iterates over all successive non-overlapping matches with
+// capture group slots, invoking fn with a borrowed flat slot slice for each match.
+// If n > 0, yields at most n matches. If n < 0, yields all matches. If n == 0,
+// returns immediately without invoking fn.
+//
+// Acquires SearchState once and reuses a single flat slot scratch buffer across
+// the entire iteration. Callers must NOT retain the slots slice after fn returns.
+func (e *Engine) ForEachSubmatch(haystack []byte, n int, fn func(slots []int) bool) {
+	e.ForEachSubmatchFrom(haystack, 0, -1, n, fn)
+}
+
+// ForEachSubmatchFrom is like ForEachSubmatch but resumes iteration from byte
+// position startPos with previous non-empty match end lastMatchEnd.
+func (e *Engine) ForEachSubmatchFrom(
+	haystack []byte,
+	startPos, lastMatchEnd, n int,
+	fn func(slots []int) bool,
+) {
+	if n == 0 || startPos > len(haystack) {
+		return
+	}
+
+	pos := startPos
+	count := 0
+
+	var scratchBuf [32]int
+	scratch := scratchBuf[:0]
+
+	state := e.getSearchState()
+	defer e.putSearchState(state)
+
+	for pos <= len(haystack) {
+		slots := e.findSubmatchAtIntoWithState(haystack, pos, scratch, state)
+		if slots == nil {
+			break
+		}
+		scratch = slots[:0]
+
+		matchStart := slots[0]
+		matchEnd := slots[1]
+
+		// Skip empty matches at the end of previous non-empty match (stdlib behavior).
+		//nolint:gocritic // badCond: intentional - checking empty match at lastMatchEnd
+		if matchStart == matchEnd && matchStart == lastMatchEnd {
+			pos = advanceAfterEmpty(haystack, pos)
+			if pos > len(haystack) {
+				break
+			}
+			continue
+		}
+
+		count++
+		if !fn(slots) {
+			break
+		}
+		if n > 0 && count >= n {
+			break
+		}
+
+		if matchStart != matchEnd {
+			lastMatchEnd = matchEnd
+		}
+
+		switch {
+		case matchStart == matchEnd:
+			pos = advanceAfterEmpty(haystack, matchEnd)
+		case matchEnd > pos:
+			pos = matchEnd
+		default:
+			pos = advanceAfterEmpty(haystack, pos)
+		}
+
+		if pos > len(haystack) {
+			break
+		}
+	}
 }
 
 // FindAllIndicesStreaming returns all non-overlapping match indices using streaming algorithm.
@@ -389,11 +585,11 @@ func (e *Engine) Count(haystack []byte, n int) int {
 }
 
 // FindAllSubmatch returns all successive matches with capture group information.
-// If n > 0, returns at most n matches. If n <= 0, returns all matches.
+// If n > 0, returns at most n matches. If n < 0, returns all matches. If n == 0, returns nil.
 //
-// Uses DFA-first two-phase search: DFA finds match boundaries, then PikeVM
-// extracts captures within the narrow match span. This reduces PikeVM work
-// from O(remaining_haystack) to O(match_len) per match.
+// Uses ForEachSubmatch to reuse a single pooled SearchState and flat slot buffer
+// across all matches, dispatching each match through certified fast paths
+// (exact literal, OnePass, bounded capture backtracker, or SlotTable PikeVM).
 //
 // Example:
 //
@@ -406,55 +602,12 @@ func (e *Engine) FindAllSubmatch(haystack []byte, n int) []*MatchWithCaptures {
 	}
 
 	var matches []*MatchWithCaptures
-	pos := 0
-	lastMatchEnd := -1
-
-	// Get state ONCE for entire iteration — eliminates sync.Pool overhead per match.
-	// Critical for race detector performance (10+ minute timeout without this).
-	state := e.getSearchState()
-	defer e.putSearchState(state)
-
-	for pos <= len(haystack) {
-		match := e.findSubmatchAtWithState(haystack, pos, state)
-		if match == nil {
-			break
-		}
-
-		matchStart := match.Start()
-		matchEnd := match.End()
-
-		// Skip empty matches at the end of previous non-empty match (stdlib behavior)
-		//nolint:gocritic // badCond: intentional - checking empty match at lastMatchEnd
-		if matchStart == matchEnd && matchStart == lastMatchEnd {
-			pos = advanceAfterEmpty(haystack, pos)
-			if pos > len(haystack) {
-				break
-			}
-			continue
-		}
-
-		matches = append(matches, match)
-
-		// Track non-empty match ends for the skip rule
-		if matchStart != matchEnd {
-			lastMatchEnd = matchEnd
-		}
-
-		// Move position past this match
-		switch {
-		case matchStart == matchEnd:
-			pos = advanceAfterEmpty(haystack, matchEnd)
-		case matchEnd > pos:
-			pos = matchEnd
-		default:
-			pos = advanceAfterEmpty(haystack, pos)
-		}
-
-		// Check limit
-		if n > 0 && len(matches) >= n {
-			break
-		}
-	}
+	e.ForEachSubmatch(haystack, n, func(slots []int) bool {
+		owned := make([]int, len(slots))
+		copy(owned, slots)
+		matches = append(matches, NewMatchWithFlatSlots(haystack, owned))
+		return true
+	})
 
 	return matches
 }

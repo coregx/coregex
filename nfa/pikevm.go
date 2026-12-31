@@ -78,10 +78,10 @@ type captureFrame struct {
 // Thread safety: PikeVM configuration (nfa) is immutable after creation.
 // For thread-safe concurrent usage, use *WithState methods with external PikeVMState.
 // The legacy methods without state use internal state and are NOT thread-safe.
-// SkipAhead is a prefilter interface for PikeVM skip-ahead optimization.
-// When NFA has no active threads, Find skips to the next candidate position
-// instead of scanning byte-by-byte. This is the Rust approach (pikevm.rs:1293).
-// Safe for both complete and partial-coverage prefilters.
+// SkipAhead is a prefilter interface for PikeVM/BoundedBacktracker skip-ahead
+// optimization. When NFA has no active threads, Find skips to the next candidate
+// position instead of scanning byte-by-byte. Implementations MUST cover every
+// valid match start position (not partial coverage).
 type SkipAhead interface {
 	Find(haystack []byte, start int) int
 }
@@ -346,7 +346,8 @@ func (p *PikeVM) ensureSlotTables(state *PikeVMState) {
 
 // SetSkipAhead sets the prefilter for skip-ahead optimization.
 // When set, PikeVM uses it to skip positions where no match can start
-// (when there are no active NFA threads). Safe for partial-coverage prefilters.
+// (when there are no active NFA threads). The prefilter must cover every
+// valid match start position (not partial coverage).
 func (p *PikeVM) SetSkipAhead(sa SkipAhead) {
 	p.skipAhead = sa
 }
@@ -1196,87 +1197,13 @@ func (p *PikeVM) searchAtWithCaptures(haystack []byte, startPos int) *MatchWithC
 //	Phase 1: DFA/strategy finds match boundaries [spanStart, spanEnd]
 //	Phase 2: PikeVM extracts captures within [spanStart, spanEnd]
 //
-// The search is anchored: threads are seeded only at spanStart, not at
-// every position. This reduces PikeVM work from O(remaining_haystack)
-// to O(match_len) per match.
-//
-// Preconditions:
-//   - 0 <= spanStart <= spanEnd <= len(haystack)
-//   - A match is known to exist in [spanStart, spanEnd] (from Phase 1)
-//
-// Returns nil if no match is found (should not happen if Phase 1 is correct).
-//
-//nolint:gocognit // Merged match-check + step loop (Rust's nexts pattern) is inherently complex
+// Uses the zero-allocation SlotTable architecture instead of COW capture slices.
 func (p *PikeVM) SearchWithCapturesInSpan(haystack []byte, spanStart, spanEnd int) *MatchWithCaptures {
-	p.ensureInternalState()
-	if spanStart > spanEnd || spanEnd > len(haystack) {
+	slots := p.SearchCapturesInSpanInto(haystack, spanStart, spanEnd, nil)
+	if slots == nil {
 		return nil
 	}
-
-	// Reset state
-	p.internalState.Queue = p.internalState.Queue[:0]
-	p.internalState.NextQueue = p.internalState.NextQueue[:0]
-	p.internalState.Visited.Clear()
-
-	// Seed thread only at spanStart (anchored search within span)
-	caps := p.newCaptures()
-	p.addThread(thread{state: p.nfa.StartAnchored(), startPos: spanStart, captures: caps}, haystack, spanStart)
-
-	lastMatchPos := -1
-	var lastMatchCaptures []int
-
-	// Process bytes from spanStart to spanEnd (not len(haystack)).
-	// The full haystack slice is kept so that addThread/step can evaluate
-	// lookbehind assertions (\b) using bytes before spanStart.
-	for pos := spanStart; pos <= spanEnd; pos++ {
-		if pos < spanEnd {
-			b := haystack[pos]
-			p.internalState.Visited.Clear()
-			for _, t := range p.internalState.Queue {
-				if p.nfa.IsMatch(t.state) {
-					if pos > lastMatchPos || lastMatchPos == -1 {
-						lastMatchPos = pos
-						lastMatchCaptures = t.captures.copyData()
-					}
-					if !p.internalState.Longest {
-						break
-					}
-					continue
-				}
-				p.step(t, b, haystack, pos+1)
-			}
-		} else {
-			// At spanEnd: only check for match states, don't step further
-			for _, t := range p.internalState.Queue {
-				if p.nfa.IsMatch(t.state) {
-					if pos > lastMatchPos || lastMatchPos == -1 {
-						lastMatchPos = pos
-						lastMatchCaptures = t.captures.copyData()
-					}
-					break
-				}
-			}
-		}
-
-		if len(p.internalState.NextQueue) == 0 && (pos >= spanEnd || lastMatchPos != -1) {
-			break
-		}
-
-		if pos >= spanEnd {
-			break
-		}
-
-		p.internalState.Queue, p.internalState.NextQueue = p.internalState.NextQueue, p.internalState.Queue[:0]
-	}
-
-	if lastMatchPos != -1 {
-		return &MatchWithCaptures{
-			Start:    spanStart,
-			End:      lastMatchPos,
-			Captures: p.buildCapturesResult(lastMatchCaptures, spanStart, lastMatchPos),
-		}
-	}
-	return nil
+	return p.buildCapturesFromSlots(slots, slots[0], slots[1])
 }
 
 // buildCapturesResult converts internal capture slots to the result format
@@ -1962,17 +1889,15 @@ func (p *PikeVM) searchWithSlotTableAnchored(haystack []byte, startPos int) (int
 // addSearchThread adds a lightweight thread to the current queue, following epsilon transitions.
 // Captures are stored in SlotTable, not in the thread.
 //
-//nolint:gocognit // Stack-based epsilon closure with 7 state types is inherently complex
+//nolint:gocognit,cyclop // Stack-based epsilon closure with 7 state types is inherently complex
 func (p *PikeVM) addSearchThread(t searchThread, haystack []byte, pos int) {
 	st := &p.internalState
 	activeSlots := st.SlotTable.ActiveSlots()
 
 	// Stack-based epsilon closure with capture save/restore (Rust approach).
 	// Uses currSlots as working buffer, modified in-place during closure.
-	// When terminal state reached: copy currSlots to SlotTable row.
-	// When StateCapture encountered: save old value, set new, push RestoreCapture.
-	// Reference: rust-regex pikevm.rs:1611-1749 (FollowEpsilon::RestoreCapture)
-
+	// Linear chains (Epsilon, passing Look, Split left branch, Capture) stay
+	// in the inner loop without redundant stack push/pop.
 	st.captureStack = st.captureStack[:0]
 	st.captureStack = append(st.captureStack, captureFrame{
 		state: t.state, startPos: t.startPos,
@@ -1992,62 +1917,64 @@ func (p *PikeVM) addSearchThread(t searchThread, haystack []byte, pos int) {
 		}
 
 		sid := frame.state
-		if !st.Visited.Insert(uint32(sid)) {
-			continue
-		}
-
-		state := p.nfa.State(sid)
-		if state == nil {
-			continue
-		}
-
-		switch state.Kind() {
-		case StateMatch, StateByteRange, StateSparse, StateRuneAny, StateRuneAnyNotNL:
-			// Terminal state: copy currSlots to this state's SlotTable row
-			if activeSlots > 2 {
-				stateSlots := st.SlotTable.ForState(sid)
-				if stateSlots != nil {
-					copy(stateSlots, st.currSlots)
-				}
-			}
-			st.SearchQueue = append(st.SearchQueue, searchThread{
-				state: sid, startPos: frame.startPos,
-			})
-
-		case StateEpsilon:
-			next := state.Epsilon()
-			if next != InvalidState {
-				st.captureStack = append(st.captureStack, captureFrame{
-					state: next, startPos: frame.startPos,
-				})
+		startPos := frame.startPos
+		for {
+			if !st.Visited.Insert(uint32(sid)) {
+				break
 			}
 
-		case StateSplit:
-			left, right := state.Split()
-			// Push right first (processed last = DFS left-first ordering)
-			if right != InvalidState {
-				st.captureStack = append(st.captureStack, captureFrame{
-					state: right, startPos: frame.startPos,
-				})
-			}
-			if left != InvalidState {
-				st.captureStack = append(st.captureStack, captureFrame{
-					state: left, startPos: frame.startPos,
-				})
+			state := p.nfa.State(sid)
+			if state == nil {
+				break
 			}
 
-		case StateCapture:
-			groupIndex, isStart, next := state.Capture()
-			if next != InvalidState {
+			switch state.Kind() {
+			case StateMatch, StateByteRange, StateSparse, StateRuneAny, StateRuneAnyNotNL:
+				// Terminal state: copy currSlots to this state's SlotTable row
 				if activeSlots > 2 {
-					slotIndex := int(groupIndex) * 2
-					if !isStart {
-						slotIndex++
+					stateSlots := st.SlotTable.ForState(sid)
+					if stateSlots != nil {
+						copy(stateSlots, st.currSlots)
 					}
-					if slotIndex < len(st.currSlots) {
+				}
+				st.SearchQueue = append(st.SearchQueue, searchThread{
+					state: sid, startPos: startPos,
+				})
+				goto nextSearchFrame
+
+			case StateEpsilon:
+				next := state.Epsilon()
+				if next != InvalidState {
+					sid = next
+					continue
+				}
+				goto nextSearchFrame
+
+			case StateSplit:
+				left, right := state.Split()
+				// Push right first (processed last = DFS left-first ordering)
+				if right != InvalidState {
+					st.captureStack = append(st.captureStack, captureFrame{
+						state: right, startPos: startPos,
+					})
+				}
+				if left != InvalidState {
+					sid = left
+					continue
+				}
+				goto nextSearchFrame
+
+			case StateCapture:
+				groupIndex, isStart, next := state.Capture()
+				if next != InvalidState {
+					if activeSlots > 2 && uint64(groupIndex) < uint64(len(st.currSlots)/2) {
+						slotIndex := int(groupIndex) * 2
+						if !isStart {
+							slotIndex++
+						}
 						// Save old value for restore
 						oldValue := st.currSlots[slotIndex]
-						// Push RestoreCapture BEFORE explore (will execute after)
+						// Push RestoreCapture BEFORE exploring next
 						st.captureStack = append(st.captureStack, captureFrame{
 							state: InvalidState, // marker: restore frame
 							slot:  slotIndex,
@@ -2056,24 +1983,42 @@ func (p *PikeVM) addSearchThread(t searchThread, haystack []byte, pos int) {
 						// Set new capture value
 						st.currSlots[slotIndex] = pos
 					}
+					sid = next
+					continue
 				}
-				st.captureStack = append(st.captureStack, captureFrame{
-					state: next, startPos: frame.startPos,
-				})
-			}
+				goto nextSearchFrame
 
-		case StateLook:
-			look, next := state.Look()
-			if checkLookAssertion(look, haystack, pos) && next != InvalidState {
-				st.captureStack = append(st.captureStack, captureFrame{
-					state: next, startPos: frame.startPos,
-				})
-			}
+			case StateLook:
+				look, next := state.Look()
+				if checkLookAssertion(look, haystack, pos) && next != InvalidState {
+					sid = next
+					continue
+				}
+				goto nextSearchFrame
 
-		case StateFail:
-			// Dead state
+			case StateFail:
+				goto nextSearchFrame
+			}
+		}
+	nextSearchFrame:
+	}
+}
+
+// addContinuationThreadToNext preserves slot-table and visited-set invariants
+// for legacy multi-byte rune continuation bytes (StateRuneAny / StateRuneAnyNotNL).
+func (p *PikeVM) addContinuationThreadToNext(t searchThread) {
+	st := &p.internalState
+	if !st.Visited.Insert(uint32(t.state)) {
+		return
+	}
+	if st.SlotTable.ActiveSlots() > 2 {
+		srcSlots := st.SlotTable.ForState(t.state)
+		dstSlots := st.NextSlotTable.ForState(t.state)
+		if srcSlots != nil && dstSlots != nil {
+			copy(dstSlots, srcSlots)
 		}
 	}
+	st.SearchNextQueue = append(st.SearchNextQueue, t)
 }
 
 // stepSearchThread processes a byte transition for a lightweight thread.
@@ -2099,7 +2044,7 @@ func (p *PikeVM) stepSearchThread(t searchThread, b byte, haystack []byte, nextP
 
 	case StateRuneAny:
 		if b >= 0x80 && b <= 0xBF {
-			p.internalState.SearchNextQueue = append(p.internalState.SearchNextQueue, t)
+			p.addContinuationThreadToNext(t)
 			return
 		}
 		runePos := nextPos - 1
@@ -2114,7 +2059,7 @@ func (p *PikeVM) stepSearchThread(t searchThread, b byte, haystack []byte, nextP
 
 	case StateRuneAnyNotNL:
 		if b >= 0x80 && b <= 0xBF {
-			p.internalState.SearchNextQueue = append(p.internalState.SearchNextQueue, t)
+			p.addContinuationThreadToNext(t)
 			return
 		}
 		runePos := nextPos - 1
@@ -2129,14 +2074,51 @@ func (p *PikeVM) stepSearchThread(t searchThread, b byte, haystack []byte, nextP
 	}
 }
 
+// tryAddTerminalToNext handles the common single-step transition into a
+// terminal NFA state directly without going through currSlots/captureStack.
+func (p *PikeVM) tryAddTerminalToNext(t searchThread, srcState StateID, activeSlots int) bool {
+	state := p.nfa.State(t.state)
+	if state == nil {
+		return false
+	}
+	switch state.Kind() {
+	case StateMatch, StateByteRange, StateSparse, StateRuneAny, StateRuneAnyNotNL:
+		st := &p.internalState
+		st.Visited.Insert(uint32(t.state))
+		if activeSlots > 2 {
+			srcSlots := st.SlotTable.ForState(srcState)
+			dstSlots := st.NextSlotTable.ForState(t.state)
+			if srcSlots != nil && dstSlots != nil {
+				copy(dstSlots, srcSlots)
+			}
+		}
+		st.SearchNextQueue = append(st.SearchNextQueue, t)
+		return true
+	}
+	return false
+}
+
 // addSearchThreadToNext adds a lightweight thread to the next queue.
 // srcState is the state we came from (for slot copying).
-// Uses stack-based epsilon closure with capture save/restore.
+// Uses direct terminal fast-path and stack-based epsilon closure with capture save/restore.
 //
 //nolint:gocognit,gocyclo,cyclop // Stack-based epsilon closure with capture save/restore
 func (p *PikeVM) addSearchThreadToNext(t searchThread, srcState StateID, haystack []byte, pos int) {
 	st := &p.internalState
+	sid := t.state
+
+	// Fast reject before copying slots when target state is already visited.
+	if st.Visited.Contains(uint32(sid)) {
+		return
+	}
+
 	activeSlots := st.SlotTable.ActiveSlots()
+
+	// Fast path for direct terminal transitions (most common step):
+	// bypass currSlots intermediate copy and captureStack push/pop.
+	if p.tryAddTerminalToNext(t, srcState, activeSlots) {
+		return
+	}
 
 	// Load currSlots from CURRENT SlotTable (source state's row)
 	if activeSlots > 2 {
@@ -2149,7 +2131,7 @@ func (p *PikeVM) addSearchThreadToNext(t searchThread, srcState StateID, haystac
 	// Stack-based epsilon closure writing to NEXT SlotTable
 	st.captureStack = st.captureStack[:0]
 	st.captureStack = append(st.captureStack, captureFrame{
-		state: t.state, startPos: t.startPos,
+		state: sid, startPos: t.startPos,
 	})
 
 	for len(st.captureStack) > 0 {
@@ -2164,59 +2146,61 @@ func (p *PikeVM) addSearchThreadToNext(t searchThread, srcState StateID, haystac
 			continue
 		}
 
-		sid := frame.state
-		if !st.Visited.Insert(uint32(sid)) {
-			continue
-		}
-
-		state := p.nfa.State(sid)
-		if state == nil {
-			continue
-		}
-
-		switch state.Kind() {
-		case StateMatch, StateByteRange, StateSparse, StateRuneAny, StateRuneAnyNotNL:
-			// Write to NEXT SlotTable (not current!)
-			if activeSlots > 2 {
-				stateSlots := st.NextSlotTable.ForState(sid)
-				if stateSlots != nil {
-					copy(stateSlots, st.currSlots)
-				}
-			}
-			st.SearchNextQueue = append(st.SearchNextQueue, searchThread{
-				state: sid, startPos: frame.startPos,
-			})
-
-		case StateEpsilon:
-			next := state.Epsilon()
-			if next != InvalidState {
-				st.captureStack = append(st.captureStack, captureFrame{
-					state: next, startPos: frame.startPos,
-				})
+		cur := frame.state
+		startPos := frame.startPos
+		for {
+			if !st.Visited.Insert(uint32(cur)) {
+				break
 			}
 
-		case StateSplit:
-			left, right := state.Split()
-			if right != InvalidState {
-				st.captureStack = append(st.captureStack, captureFrame{
-					state: right, startPos: frame.startPos,
-				})
-			}
-			if left != InvalidState {
-				st.captureStack = append(st.captureStack, captureFrame{
-					state: left, startPos: frame.startPos,
-				})
+			state := p.nfa.State(cur)
+			if state == nil {
+				break
 			}
 
-		case StateCapture:
-			groupIndex, isStart, next := state.Capture()
-			if next != InvalidState {
+			switch state.Kind() {
+			case StateMatch, StateByteRange, StateSparse, StateRuneAny, StateRuneAnyNotNL:
+				// Write to NEXT SlotTable (not current!)
 				if activeSlots > 2 {
-					slotIndex := int(groupIndex) * 2
-					if !isStart {
-						slotIndex++
+					stateSlots := st.NextSlotTable.ForState(cur)
+					if stateSlots != nil {
+						copy(stateSlots, st.currSlots)
 					}
-					if slotIndex < len(st.currSlots) {
+				}
+				st.SearchNextQueue = append(st.SearchNextQueue, searchThread{
+					state: cur, startPos: startPos,
+				})
+				goto nextToNextFrame
+
+			case StateEpsilon:
+				next := state.Epsilon()
+				if next != InvalidState {
+					cur = next
+					continue
+				}
+				goto nextToNextFrame
+
+			case StateSplit:
+				left, right := state.Split()
+				if right != InvalidState {
+					st.captureStack = append(st.captureStack, captureFrame{
+						state: right, startPos: startPos,
+					})
+				}
+				if left != InvalidState {
+					cur = left
+					continue
+				}
+				goto nextToNextFrame
+
+			case StateCapture:
+				groupIndex, isStart, next := state.Capture()
+				if next != InvalidState {
+					if activeSlots > 2 && uint64(groupIndex) < uint64(len(st.currSlots)/2) {
+						slotIndex := int(groupIndex) * 2
+						if !isStart {
+							slotIndex++
+						}
 						oldValue := st.currSlots[slotIndex]
 						st.captureStack = append(st.captureStack, captureFrame{
 							state: InvalidState,
@@ -2225,23 +2209,76 @@ func (p *PikeVM) addSearchThreadToNext(t searchThread, srcState StateID, haystac
 						})
 						st.currSlots[slotIndex] = pos
 					}
+					cur = next
+					continue
 				}
-				st.captureStack = append(st.captureStack, captureFrame{
-					state: next, startPos: frame.startPos,
-				})
-			}
+				goto nextToNextFrame
 
-		case StateLook:
-			look, next := state.Look()
-			if checkLookAssertion(look, haystack, pos) && next != InvalidState {
-				st.captureStack = append(st.captureStack, captureFrame{
-					state: next, startPos: frame.startPos,
-				})
-			}
+			case StateLook:
+				look, next := state.Look()
+				if checkLookAssertion(look, haystack, pos) && next != InvalidState {
+					cur = next
+					continue
+				}
+				goto nextToNextFrame
 
-		case StateFail:
+			case StateFail:
+				goto nextToNextFrame
+			}
 		}
+	nextToNextFrame:
 	}
+}
+
+// ensureSlotSlice returns a slice of length n, reusing dst when its capacity suffices.
+func ensureSlotSlice(dst []int, n int) []int {
+	if cap(dst) >= n {
+		return dst[:n]
+	}
+	return make([]int, n)
+}
+
+// SearchCapturesAtInto finds the first match with captures starting at 'at'
+// and writes the flat slot positions [start0, end0, start1, end1, ...] into dst.
+//
+// Returns a slice of length 2*CaptureCount() on match (reusing dst if cap suffices),
+// or nil if no match is found. Unmatched capture slots are set to -1.
+func (p *PikeVM) SearchCapturesAtInto(haystack []byte, at int, dst []int) []int {
+	p.ensureInternalState()
+	if at < 0 || at > len(haystack) {
+		return nil
+	}
+
+	p.ensureSlotTables(&p.internalState)
+
+	totalSlots := p.nfa.CaptureCount() * 2
+	p.internalState.SlotTable.SetActiveSlots(totalSlots)
+	p.internalState.NextSlotTable.SetActiveSlots(totalSlots)
+
+	if p.nfa.IsAnchored() {
+		return p.searchCapturesAnchoredInto(haystack, at, len(haystack), dst)
+	}
+	return p.searchCapturesUnanchoredInto(haystack, at, dst)
+}
+
+// SearchCapturesInSpanInto finds the best match anchored at spanStart and ending
+// at or before spanEnd, writing flat slot positions into dst.
+//
+// The full haystack is passed so look assertions (\b, ^, $) at span boundaries
+// see the surrounding bytes. Returns nil if no match is found.
+func (p *PikeVM) SearchCapturesInSpanInto(haystack []byte, spanStart, spanEnd int, dst []int) []int {
+	p.ensureInternalState()
+	if spanStart < 0 || spanStart > spanEnd || spanEnd > len(haystack) {
+		return nil
+	}
+
+	p.ensureSlotTables(&p.internalState)
+
+	totalSlots := p.nfa.CaptureCount() * 2
+	p.internalState.SlotTable.SetActiveSlots(totalSlots)
+	p.internalState.NextSlotTable.SetActiveSlots(totalSlots)
+
+	return p.searchCapturesAnchoredInto(haystack, spanStart, spanEnd, dst)
 }
 
 // SearchWithSlotTableCaptures finds the first match and returns captures.
@@ -2255,67 +2292,78 @@ func (p *PikeVM) SearchWithSlotTableCaptures(haystack []byte) *MatchWithCaptures
 // Uses dual SlotTable (curr/next) for zero-allocation capture tracking.
 // Matches Rust's PikeVM Cache with curr/next ActiveStates (pikevm.rs:1878).
 func (p *PikeVM) SearchWithSlotTableCapturesAt(haystack []byte, at int) *MatchWithCaptures {
-	p.ensureInternalState()
-	if at > len(haystack) {
+	slots := p.SearchCapturesAtInto(haystack, at, nil)
+	if slots == nil {
 		return nil
 	}
-
-	// Lazy init SlotTables (only on first capture search)
-	p.ensureSlotTables(&p.internalState)
-
-	totalSlots := p.nfa.CaptureCount() * 2
-	p.internalState.SlotTable.SetActiveSlots(totalSlots)
-	p.internalState.NextSlotTable.SetActiveSlots(totalSlots)
-
-	numGroups := p.nfa.CaptureCount()
-
-	_ = numGroups
-
-	// No short-circuit for at==len(haystack) or empty haystack:
-	// full search handles EOI via epsilon closure and produces proper
-	// capture slots (unlike matchesEmptyAt which returns nil slots).
-
-	if p.nfa.IsAnchored() {
-		return p.searchWithSlotTableCapturesAnchored(haystack, at)
-	}
-	return p.searchWithSlotTableCapturesUnanchored(haystack, at)
+	return p.buildCapturesFromSlots(slots, slots[0], slots[1])
 }
 
-// searchWithSlotTableCapturesUnanchored implements unanchored search with captures.
-// Captures stored in SlotTable per-state, saved to bestSlots on match.
+// searchCapturesUnanchoredInto implements unanchored capture search writing
+// the winning match directly into dst (zero intermediate bestSlots allocation).
+//
+// SlotTable rows are overwritten whenever a state enters SearchQueue/SearchNextQueue,
+// so O(states*slots) table resets are unnecessary.
 //
 //nolint:gocognit,gocyclo,cyclop // Merged match-check + step + seed loop
-func (p *PikeVM) searchWithSlotTableCapturesUnanchored(haystack []byte, startAt int) *MatchWithCaptures {
+func (p *PikeVM) searchCapturesUnanchoredInto(haystack []byte, startAt int, dst []int) []int {
 	st := &p.internalState
 	st.SearchQueue = st.SearchQueue[:0]
 	st.SearchNextQueue = st.SearchNextQueue[:0]
 	st.Visited.Clear()
-	st.SlotTable.Reset()
-	st.NextSlotTable.Reset()
 
 	totalSlots := st.SlotTable.ActiveSlots()
-	st.NextSlotTable.SetActiveSlots(totalSlots)
 	bestStart := -1
 	bestEnd := -1
-	var bestSlots []int
+	var out []int
+	isUTF8 := p.nfa.IsUTF8()
+	nextRuneBoundary := startAt
+	if isUTF8 {
+		nextRuneBoundary = nextUTF8RuneStart(haystack, startAt)
+	}
 
 	for pos := startAt; pos <= len(haystack); pos++ {
 		if bestStart == -1 {
-			if len(st.SearchQueue) == 0 && p.skipAhead != nil && pos > startAt {
-				candidate := p.skipAhead.Find(haystack, pos)
-				if candidate == -1 {
-					break
+			if len(st.SearchQueue) == 0 {
+				if p.skipAhead != nil && pos < len(haystack) {
+					minPos := pos
+					if isUTF8 && minPos < nextRuneBoundary {
+						minPos = nextRuneBoundary
+					}
+					candidate := nextSkipCandidate(haystack, minPos, p.skipAhead, isUTF8)
+					if candidate < 0 {
+						break
+					}
+					pos = candidate
+					if pos > nextRuneBoundary {
+						nextRuneBoundary = pos
+					}
 				}
-				pos = candidate
+				// No surviving threads in SearchQueue: clear any stale Visited
+				// marks left over from a previous position's failed seed.
+				st.Visited.Clear()
 			}
-			// DON'T clear Visited here — states already in SearchQueue must
-			// not be overwritten by new seed. Visited prevents re-entry.
-			// Visited is cleared before step loop (below), not before seed.
-			startSid := p.nfa.StartAnchored()
-			for i := range st.currSlots {
-				st.currSlots[i] = -1
+			// Only seed unanchored starts on UTF-8 rune boundaries (or invalid
+			// single-byte positions where DecodeRune returns width 1), never
+			// inside a valid multi-byte UTF-8 sequence.
+			canSeed := !isUTF8 || pos >= nextRuneBoundary
+			if canSeed {
+				if isUTF8 {
+					if pos < len(haystack) && haystack[pos] >= 0x80 {
+						_, w := utf8.DecodeRune(haystack[pos:])
+						nextRuneBoundary = pos + w
+					} else {
+						nextRuneBoundary = pos + 1
+					}
+				}
+				// DON'T clear Visited here when SearchQueue is non-empty — states
+				// already in SearchQueue must not be overwritten by a new seed.
+				startSid := p.nfa.StartAnchored()
+				for i := range st.currSlots {
+					st.currSlots[i] = -1
+				}
+				p.addSearchThread(searchThread{state: startSid, startPos: pos}, haystack, pos)
 			}
-			p.addSearchThread(searchThread{state: startSid, startPos: pos}, haystack, pos)
 		}
 
 		if pos < len(haystack) {
@@ -2326,13 +2374,16 @@ func (p *PikeVM) searchWithSlotTableCapturesUnanchored(haystack []byte, startAt 
 					if p.isBetterMatch(bestStart, bestEnd, t.startPos, pos) {
 						bestStart = t.startPos
 						bestEnd = pos
-						// Read from CURRENT SlotTable
-						matchSlots := st.SlotTable.ForState(t.state)
-						if matchSlots != nil && totalSlots > 0 {
-							if bestSlots == nil {
-								bestSlots = make([]int, totalSlots)
+						if totalSlots > 0 {
+							out = ensureSlotSlice(dst, totalSlots)
+							dst = out
+							if totalSlots > 2 {
+								if matchSlots := st.SlotTable.ForState(t.state); matchSlots != nil {
+									copy(out, matchSlots)
+								}
 							}
-							copy(bestSlots, matchSlots)
+							out[0] = bestStart
+							out[1] = bestEnd
 						}
 					}
 					if !st.Longest {
@@ -2349,12 +2400,16 @@ func (p *PikeVM) searchWithSlotTableCapturesUnanchored(haystack []byte, startAt 
 					if p.isBetterMatch(bestStart, bestEnd, t.startPos, pos) {
 						bestStart = t.startPos
 						bestEnd = pos
-						matchSlots := st.SlotTable.ForState(t.state)
-						if matchSlots != nil && totalSlots > 0 {
-							if bestSlots == nil {
-								bestSlots = make([]int, totalSlots)
+						if totalSlots > 0 {
+							out = ensureSlotSlice(dst, totalSlots)
+							dst = out
+							if totalSlots > 2 {
+								if matchSlots := st.SlotTable.ForState(t.state); matchSlots != nil {
+									copy(out, matchSlots)
+								}
 							}
-							copy(bestSlots, matchSlots)
+							out[0] = bestStart
+							out[1] = bestEnd
 						}
 					}
 					break
@@ -2387,22 +2442,25 @@ func (p *PikeVM) searchWithSlotTableCapturesUnanchored(haystack []byte, startAt 
 	if bestStart == -1 {
 		return nil
 	}
-	return p.buildCapturesFromSlots(bestSlots, bestStart, bestEnd)
+	if totalSlots == 0 {
+		out = ensureSlotSlice(dst, 2)
+		out[0] = bestStart
+		out[1] = bestEnd
+	}
+	return out
 }
 
-// searchWithSlotTableCapturesAnchored implements anchored search with captures.
+// searchCapturesAnchoredInto implements anchored capture search from startPos
+// up to limit (inclusive), writing flat capture slots directly into dst.
 //
 //nolint:gocognit // Merged match-check + step loop (Rust's nexts pattern)
-func (p *PikeVM) searchWithSlotTableCapturesAnchored(haystack []byte, startPos int) *MatchWithCaptures {
+func (p *PikeVM) searchCapturesAnchoredInto(haystack []byte, startPos, limit int, dst []int) []int {
 	st := &p.internalState
 	st.SearchQueue = st.SearchQueue[:0]
 	st.SearchNextQueue = st.SearchNextQueue[:0]
 	st.Visited.Clear()
-	st.SlotTable.Reset()
-	st.NextSlotTable.Reset()
 
 	totalSlots := st.SlotTable.ActiveSlots()
-	st.NextSlotTable.SetActiveSlots(totalSlots)
 
 	startSid := p.nfa.StartAnchored()
 	for i := range st.currSlots {
@@ -2411,22 +2469,26 @@ func (p *PikeVM) searchWithSlotTableCapturesAnchored(haystack []byte, startPos i
 	p.addSearchThread(searchThread{state: startSid, startPos: startPos}, haystack, startPos)
 
 	lastMatchPos := -1
-	var bestSlots []int
+	var out []int
 
-	for pos := startPos; pos <= len(haystack); pos++ {
-		if pos < len(haystack) {
+	for pos := startPos; pos <= limit; pos++ {
+		if pos < limit {
 			b := haystack[pos]
 			st.Visited.Clear()
 			for _, t := range st.SearchQueue {
 				if p.nfa.IsMatch(t.state) {
 					if pos > lastMatchPos || lastMatchPos == -1 {
 						lastMatchPos = pos
-						matchSlots := st.SlotTable.ForState(t.state)
-						if matchSlots != nil && totalSlots > 0 {
-							if bestSlots == nil {
-								bestSlots = make([]int, totalSlots)
+						if totalSlots > 0 {
+							out = ensureSlotSlice(dst, totalSlots)
+							dst = out
+							if totalSlots > 2 {
+								if matchSlots := st.SlotTable.ForState(t.state); matchSlots != nil {
+									copy(out, matchSlots)
+								}
 							}
-							copy(bestSlots, matchSlots)
+							out[0] = startPos
+							out[1] = lastMatchPos
 						}
 					}
 					if !st.Longest {
@@ -2441,12 +2503,16 @@ func (p *PikeVM) searchWithSlotTableCapturesAnchored(haystack []byte, startPos i
 				if p.nfa.IsMatch(t.state) {
 					if pos > lastMatchPos || lastMatchPos == -1 {
 						lastMatchPos = pos
-						matchSlots := st.SlotTable.ForState(t.state)
-						if matchSlots != nil && totalSlots > 0 {
-							if bestSlots == nil {
-								bestSlots = make([]int, totalSlots)
+						if totalSlots > 0 {
+							out = ensureSlotSlice(dst, totalSlots)
+							dst = out
+							if totalSlots > 2 {
+								if matchSlots := st.SlotTable.ForState(t.state); matchSlots != nil {
+									copy(out, matchSlots)
+								}
 							}
-							copy(bestSlots, matchSlots)
+							out[0] = startPos
+							out[1] = lastMatchPos
 						}
 					}
 					break
@@ -2454,10 +2520,10 @@ func (p *PikeVM) searchWithSlotTableCapturesAnchored(haystack []byte, startPos i
 			}
 		}
 
-		if len(st.SearchNextQueue) == 0 && (pos >= len(haystack) || lastMatchPos != -1) {
+		if len(st.SearchNextQueue) == 0 {
 			break
 		}
-		if pos >= len(haystack) {
+		if pos >= limit {
 			break
 		}
 
@@ -2468,12 +2534,24 @@ func (p *PikeVM) searchWithSlotTableCapturesAnchored(haystack []byte, startPos i
 	if lastMatchPos == -1 {
 		return nil
 	}
-	return p.buildCapturesFromSlots(bestSlots, startPos, lastMatchPos)
+	if totalSlots == 0 {
+		out = ensureSlotSlice(dst, 2)
+		out[0] = startPos
+		out[1] = lastMatchPos
+	}
+	return out
 }
 
 // buildCapturesFromSlots converts flat slot data to MatchWithCaptures result.
 func (p *PikeVM) buildCapturesFromSlots(slots []int, matchStart, matchEnd int) *MatchWithCaptures {
 	numGroups := p.nfa.CaptureCount()
+	if numGroups == 0 {
+		return &MatchWithCaptures{
+			Start:    matchStart,
+			End:      matchEnd,
+			Captures: [][]int{{matchStart, matchEnd}},
+		}
+	}
 	captures := make([][]int, numGroups)
 	captures[0] = []int{matchStart, matchEnd}
 

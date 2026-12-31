@@ -1,5 +1,7 @@
 package nfa
 
+import "sync"
+
 // BoundedBacktracker implements a bounded backtracking regex matcher.
 // It uses generation-based visited tracking with uint8 for (state, position) pairs,
 // providing 4x memory efficiency over uint32 tracking while maintaining O(1) reset.
@@ -29,10 +31,17 @@ type BoundedBacktracker struct {
 	// internalState is used by legacy non-thread-safe methods.
 	// For concurrent usage, use *WithState methods with external BacktrackerState.
 	internalState BacktrackerState
+
+	// Lazily computed graph metadata for capture backtracking (thread-safe via sync.Once).
+	capInit          sync.Once
+	capVisitID       []int32 // >=0 compact visited index for merge/cycle states; -1 otherwise
+	capNumChecked    int     // number of states requiring visited tracking
+	capSparseOverlap bool    // true if any StateSparse has overlapping byte ranges
 }
 
 // BacktrackerState holds mutable per-search state for BoundedBacktracker.
-// This struct should be pooled (via sync.Pool) for concurrent usage.
+// This struct should be constructed with NewBacktrackerState() (or keyed struct
+// literals) and pooled (via sync.Pool) for concurrent usage.
 // Each goroutine must use its own BacktrackerState instance.
 type BacktrackerState struct {
 	// Visited stores generation numbers for (state, position) pairs.
@@ -64,6 +73,13 @@ type BacktrackerState struct {
 	// When true, explores all branches to find the longest match instead of
 	// returning on the first match found.
 	Longest bool
+
+	// Capture-backtracker per-search state (lazily allocated on first capture search).
+	capBits   []uint64  // 1-bit visited bitset per (state, relPos)
+	capRowGen []uint16  // per-position lazy-clear generation counter
+	capGen    uint16    // current capture-search generation
+	capStack  []btFrame // explicit DFS + capture undo stack
+	capSlots  []int     // working capture slots when caller passes dst == nil
 }
 
 // NewBoundedBacktracker creates a new bounded backtracker for the given NFA.
@@ -162,11 +178,9 @@ func (b *BoundedBacktracker) reset(state *BacktrackerState, haystackLen int) {
 
 	// Increment generation for fresh visited state (O(1) instead of O(n) clear)
 	state.Generation++
-	// Handle overflow by clearing array (every 65536 searches - rare)
+	// Handle overflow by clearing full capacity (every 65536 searches - rare)
 	if state.Generation == 0 {
-		for i := range state.Visited {
-			state.Visited[i] = 0
-		}
+		clear(state.Visited[:cap(state.Visited)])
 		state.Generation = 1
 	}
 }
@@ -289,11 +303,9 @@ func (b *BoundedBacktracker) SearchAtWithState(haystack []byte, at int, state *B
 		// O(1) reset: increment generation instead of O(n) array clear
 		// This is the key optimization that makes Search fast on large inputs
 		state.Generation++
-		// Handle overflow by resetting the array (every 256 searches)
+		// Handle overflow by resetting full capacity (every 65536 searches)
 		if state.Generation == 0 {
-			for i := range state.Visited {
-				state.Visited[i] = 0
-			}
+			clear(state.Visited[:cap(state.Visited)])
 			state.Generation = 1
 		}
 	}

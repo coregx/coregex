@@ -134,10 +134,16 @@ func (m *Match) Contains(pos int) bool {
 
 // MatchWithCaptures represents a match with capture group information.
 // Group 0 is always the entire match, groups 1+ are explicit capture groups.
+//
+// Internally stores either nested captures (when constructed via NewMatchWithCaptures)
+// or a flat owned slot buffer [start0, end0, start1, end1, ...] (when constructed
+// via NewMatchWithFlatSlots) to avoid per-group []int heap allocations.
 type MatchWithCaptures struct {
 	haystack []byte
 	// captures[i] = [start, end] for group i, or nil if not captured
 	captures [][]int
+	// flatSlots stores [start0, end0, ...] when constructed from flat slots.
+	flatSlots []int
 }
 
 // NewMatchWithCaptures creates a MatchWithCaptures from capture positions.
@@ -148,8 +154,21 @@ func NewMatchWithCaptures(haystack []byte, captures [][]int) *MatchWithCaptures 
 	}
 }
 
+// NewMatchWithFlatSlots creates a MatchWithCaptures owning a flat slot slice
+// [start0, end0, start1, end1, ...] with -1 for unmatched groups.
+// Avoids allocating [][]int and per-group []int slices.
+func NewMatchWithFlatSlots(haystack []byte, slots []int) *MatchWithCaptures {
+	return &MatchWithCaptures{
+		haystack:  haystack,
+		flatSlots: slots,
+	}
+}
+
 // Start returns the start position of the entire match (group 0).
 func (m *MatchWithCaptures) Start() int {
+	if len(m.flatSlots) >= 2 {
+		return m.flatSlots[0]
+	}
 	if len(m.captures) > 0 && m.captures[0] != nil {
 		return m.captures[0][0]
 	}
@@ -158,6 +177,9 @@ func (m *MatchWithCaptures) Start() int {
 
 // End returns the end position of the entire match (group 0).
 func (m *MatchWithCaptures) End() int {
+	if len(m.flatSlots) >= 2 {
+		return m.flatSlots[1]
+	}
 	if len(m.captures) > 0 && m.captures[0] != nil {
 		return m.captures[0][1]
 	}
@@ -166,11 +188,9 @@ func (m *MatchWithCaptures) End() int {
 
 // Bytes returns the matched bytes for group 0 (entire match).
 func (m *MatchWithCaptures) Bytes() []byte {
-	if len(m.captures) > 0 && m.captures[0] != nil {
-		start, end := m.captures[0][0], m.captures[0][1]
-		if start >= 0 && end >= start && end <= len(m.haystack) {
-			return m.haystack[start:end]
-		}
+	start, end := m.Start(), m.End()
+	if start >= 0 && end >= start && end <= len(m.haystack) {
+		return m.haystack[start:end]
 	}
 	return nil
 }
@@ -182,12 +202,26 @@ func (m *MatchWithCaptures) String() string {
 
 // NumCaptures returns the number of capture groups (including group 0).
 func (m *MatchWithCaptures) NumCaptures() int {
+	if len(m.flatSlots) > 0 {
+		return len(m.flatSlots) / 2
+	}
 	return len(m.captures)
 }
 
 // Group returns the captured text for the specified group.
 // Group 0 is the entire match. Returns nil if group was not captured.
 func (m *MatchWithCaptures) Group(index int) []byte {
+	if len(m.flatSlots) > 0 {
+		if index < 0 || index >= len(m.flatSlots)/2 {
+			return nil
+		}
+		off := index * 2
+		start, end := m.flatSlots[off], m.flatSlots[off+1]
+		if start >= 0 && end >= start && end <= len(m.haystack) {
+			return m.haystack[start:end:end]
+		}
+		return nil
+	}
 	if index < 0 || index >= len(m.captures) {
 		return nil
 	}
@@ -209,6 +243,16 @@ func (m *MatchWithCaptures) GroupString(index int) string {
 // GroupIndex returns [start, end] positions for the specified group.
 // Returns nil if group was not captured.
 func (m *MatchWithCaptures) GroupIndex(index int) []int {
+	if len(m.flatSlots) > 0 {
+		if index < 0 || index >= len(m.flatSlots)/2 {
+			return nil
+		}
+		off := index * 2
+		if m.flatSlots[off] < 0 || m.flatSlots[off+1] < 0 {
+			return nil
+		}
+		return m.flatSlots[off : off+2 : off+2]
+	}
 	if index < 0 || index >= len(m.captures) {
 		return nil
 	}
@@ -218,8 +262,9 @@ func (m *MatchWithCaptures) GroupIndex(index int) []int {
 // AllGroups returns all captured groups as byte slices.
 // Result[0] is the entire match, result[i] may be nil if group i was not captured.
 func (m *MatchWithCaptures) AllGroups() [][]byte {
-	result := make([][]byte, len(m.captures))
-	for i := range m.captures {
+	n := m.NumCaptures()
+	result := make([][]byte, n)
+	for i := 0; i < n; i++ {
 		result[i] = m.Group(i)
 	}
 	return result
@@ -227,8 +272,9 @@ func (m *MatchWithCaptures) AllGroups() [][]byte {
 
 // AllGroupStrings returns all captured groups as strings.
 func (m *MatchWithCaptures) AllGroupStrings() []string {
-	result := make([]string, len(m.captures))
-	for i := range m.captures {
+	n := m.NumCaptures()
+	result := make([]string, n)
+	for i := 0; i < n; i++ {
 		result[i] = m.GroupString(i)
 	}
 	return result
