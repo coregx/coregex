@@ -54,7 +54,8 @@ func ExtractFirstBytes(re *syntax.Regexp) *FirstByteSet {
 	}
 
 	result := &FirstByteSet{complete: true}
-	if !extractFirstBytesRecursive(re, result, 0) {
+	ok, nullable := extractFirstBytesRecursive(re, result, 0)
+	if !ok || nullable {
 		return nil
 	}
 
@@ -95,6 +96,9 @@ func extractFirstBytesLiteral(re *syntax.Regexp, result *FirstByteSet) bool {
 }
 
 func extractFirstBytesCharClass(re *syntax.Regexp, result *FirstByteSet) bool {
+	if len(re.Rune) == 0 {
+		return false
+	}
 	for i := 0; i < len(re.Rune); i += 2 {
 		lo, hi := re.Rune[i], re.Rune[i+1]
 		if lo >= 0x80 {
@@ -133,99 +137,115 @@ func extractFirstBytesCharClass(re *syntax.Regexp, result *FirstByteSet) bool {
 	return result.count > 0
 }
 
-//nolint:gocyclo,cyclop
-func extractFirstBytesRecursive(re *syntax.Regexp, result *FirstByteSet, depth int) bool {
+// extractFirstBytesRecursive populates result with possible first bytes of re.
+// ok is false when first bytes cannot be reliably determined.
+// nullable is true when re can match the empty string (zero bytes consumed),
+// in which case a parent OpConcat must also inspect subsequent sub-expressions
+// and top-level ExtractFirstBytes must reject the pattern.
+func extractFirstBytesRecursive(re *syntax.Regexp, result *FirstByteSet, depth int) (ok, nullable bool) {
 	if depth > maxFirstBytesDepth {
-		return false
+		return false, false
 	}
 
 	switch re.Op {
 	case syntax.OpLiteral:
-		return extractFirstBytesLiteral(re, result)
+		if len(re.Rune) == 0 {
+			return true, true
+		}
+		return extractFirstBytesLiteral(re, result), false
 
 	case syntax.OpCharClass:
-		return extractFirstBytesCharClass(re, result)
+		return extractFirstBytesCharClass(re, result), false
 
 	case syntax.OpAnyCharNotNL:
-		// . matches any byte except newline
-		for i := 0; i < 256; i++ {
-			if i != '\n' && !result.bytes[byte(i)] {
-				result.bytes[byte(i)] = true
-				result.count++
-			}
-		}
-		return true
+		addAllBytesExcept(result, '\n')
+		return true, false
 
 	case syntax.OpAnyChar:
-		// (?s). matches any byte
-		for i := 0; i < 256; i++ {
-			if !result.bytes[byte(i)] {
-				result.bytes[byte(i)] = true
-				result.count++
-			}
-		}
-		return true
+		addAllBytes(result)
+		return true, false
 
-	case syntax.OpBeginLine, syntax.OpBeginText:
-		// Anchors don't consume bytes, skip to next
-		return true
+	case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpBeginText,
+		syntax.OpEndLine, syntax.OpEndText,
+		syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		// Zero-width ops consume no bytes: valid, but nullable.
+		return true, true
 
-	case syntax.OpEndLine, syntax.OpEndText:
-		// End anchors: pattern could match at end, need to check next part
-		return true
-
-	case syntax.OpCapture:
-		// Capture group: recurse into content
+	case syntax.OpCapture, syntax.OpPlus:
 		if len(re.Sub) != 1 {
-			return false
+			return false, false
 		}
 		return extractFirstBytesRecursive(re.Sub[0], result, depth+1)
 
 	case syntax.OpConcat:
-		// Concatenation: find first non-anchor part
-		for _, sub := range re.Sub {
-			// Skip anchors
-			if sub.Op == syntax.OpBeginLine || sub.Op == syntax.OpBeginText {
-				continue
-			}
-			return extractFirstBytesRecursive(sub, result, depth+1)
-		}
-		return false // All anchors, no content
+		return extractFirstBytesConcat(re.Sub, result, depth+1)
 
 	case syntax.OpAlternate:
-		// Alternation: union of all branches
-		for _, sub := range re.Sub {
-			if !extractFirstBytesRecursive(sub, result, depth+1) {
-				return false
-			}
-		}
-		return true
+		return extractFirstBytesAlternate(re.Sub, result, depth+1)
 
 	case syntax.OpStar, syntax.OpQuest:
 		// *, ? can match empty, not suitable for first-byte prefilter
 		result.complete = false
-		return false
-
-	case syntax.OpPlus:
-		// + requires at least one match
-		if len(re.Sub) != 1 {
-			return false
-		}
-		return extractFirstBytesRecursive(re.Sub[0], result, depth+1)
+		return false, false
 
 	case syntax.OpRepeat:
 		// {n,m}: if n > 0, first bytes are from sub
-		if re.Min == 0 {
+		if re.Min == 0 || len(re.Sub) != 1 {
 			result.complete = false
-			return false
-		}
-		if len(re.Sub) != 1 {
-			return false
+			return false, false
 		}
 		return extractFirstBytesRecursive(re.Sub[0], result, depth+1)
 
 	default:
 		// Unknown op, bail out
-		return false
+		return false, false
 	}
+}
+
+func addAllBytesExcept(result *FirstByteSet, excluded byte) {
+	for i := 0; i < 256; i++ {
+		if byte(i) != excluded && !result.bytes[byte(i)] {
+			result.bytes[byte(i)] = true
+			result.count++
+		}
+	}
+}
+
+func addAllBytes(result *FirstByteSet) {
+	for i := 0; i < 256; i++ {
+		if !result.bytes[byte(i)] {
+			result.bytes[byte(i)] = true
+			result.count++
+		}
+	}
+}
+
+func extractFirstBytesConcat(subs []*syntax.Regexp, result *FirstByteSet, depth int) (ok, nullable bool) {
+	for _, sub := range subs {
+		subOK, subNullable := extractFirstBytesRecursive(sub, result, depth)
+		if !subOK {
+			return false, false
+		}
+		if !subNullable {
+			return true, false
+		}
+	}
+	return true, true
+}
+
+func extractFirstBytesAlternate(subs []*syntax.Regexp, result *FirstByteSet, depth int) (ok, nullable bool) {
+	if len(subs) == 0 {
+		return false, false
+	}
+	anyNullable := false
+	for _, sub := range subs {
+		subOK, subNullable := extractFirstBytesRecursive(sub, result, depth)
+		if !subOK {
+			return false, false
+		}
+		if subNullable {
+			anyNullable = true
+		}
+	}
+	return true, anyNullable
 }
