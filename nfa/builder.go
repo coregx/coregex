@@ -144,9 +144,36 @@ func (b *Builder) AddCapture(captureIndex uint32, isStart bool, next StateID) St
 }
 
 // AddLook adds a zero-width assertion state (look-around).
-// look is the assertion type (start/end of text/line).
+// look is the assertion type (start/end of text/line, word boundary, invalid UTF-8).
 // next is the state to transition to if the assertion succeeds.
 func (b *Builder) AddLook(look Look, next StateID) StateID {
+	// Register byte class boundaries required so lazy DFA transitions cached
+	// per equivalence class never mix bytes with different assertion behavior.
+	switch look {
+	case LookStartLine, LookEndLine:
+		b.byteClassSet.SetByte('\n')
+
+	case LookWordBoundary, LookNoWordBoundary:
+		b.byteClassSet.SetRange('0', '9')
+		b.byteClassSet.SetRange('A', 'Z')
+		b.byteClassSet.SetByte('_')
+		b.byteClassSet.SetRange('a', 'z')
+
+	case LookInvalidUTF8:
+		// Partition non-ASCII bytes to match every UTF-8 validator state transition.
+		b.byteClassSet.SetRange(0x80, 0x8F)
+		b.byteClassSet.SetRange(0x90, 0x9F)
+		b.byteClassSet.SetRange(0xA0, 0xBF)
+		b.byteClassSet.SetRange(0xC2, 0xDF)
+		b.byteClassSet.SetByte(0xE0)
+		b.byteClassSet.SetByte(0xED)
+		b.byteClassSet.SetByte(0xF0)
+		b.byteClassSet.SetByte(0xF4)
+
+	case LookStartText, LookEndText:
+		// Depend only on start/EOI position, not byte values.
+	}
+
 	id := StateID(conv.IntToUint32(len(b.states)))
 	b.states = append(b.states, State{
 		id:   id,

@@ -375,3 +375,56 @@ func BenchmarkWordBoundary(b *testing.B) {
 		}
 	})
 }
+
+// TestLookAssertionByteClassesCacheOrder verifies that repeated searches on a
+// single compiled Regex never poison lazy DFA equivalence-class transitions for
+// word boundaries, multiline line anchors, or invalid UTF-8 assertions.
+func TestLookAssertionByteClassesCacheOrder(t *testing.T) {
+	tests := []struct {
+		name    string
+		pattern string
+		seq     []string
+	}{
+		{
+			name:    "word_boundary_ip_poison_fp",
+			pattern: `\b(?P<ip>(?:\d{1,3}\.){3}\d{1,3})\b`,
+			seq:     []string{"=192.168.10.42", "x192.168.10.42", "==x192.168.10.42", "client=192.168.10.42 ok"},
+		},
+		{
+			name:    "word_boundary_ip_poison_fn",
+			pattern: `\b(?P<ip>(?:\d{1,3}\.){3}\d{1,3})\b`,
+			seq:     []string{"client=192.168.10.42 ok", "ab=192.168.10.42", "x192.168.10.42", "=192.168.10.42"},
+		},
+		{
+			name:    "multiline_start_poison_fp",
+			pattern: `(?m)^(?:\d{1,3}\.){3}\d{1,3}`,
+			seq:     []string{"\n1.2.3.4", " 1.2.3.4", " \n1.2.3.4", "  1.2.3.4"},
+		},
+		{
+			name:    "multiline_start_poison_fn",
+			pattern: `(?m)^(?:\d{1,3}\.){3}\d{1,3}`,
+			seq:     []string{"  1.2.3.4", " \n1.2.3.4", " 1.2.3.4", "\n1.2.3.4"},
+		},
+		{
+			name:    "invalid_utf8_fffd_order",
+			pattern: "\uFFFD",
+			seq:     []string{"\xC0\x80", "\xC2\x80", "\xE0\x90\x80", "\xE0\xA0\x80", "\xC2\x80", "\xC0\x80"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stdRe := regexp.MustCompile(tt.pattern)
+			cgxRe := MustCompile(tt.pattern)
+
+			for step, in := range tt.seq {
+				if got, want := cgxRe.MatchString(in), stdRe.MatchString(in); got != want {
+					t.Errorf("step %d MatchString(%q) = %v, stdlib = %v", step, in, got, want)
+				}
+				if got, want := cgxRe.FindString(in), stdRe.FindString(in); got != want {
+					t.Errorf("step %d FindString(%q) = %q, stdlib = %q", step, in, got, want)
+				}
+			}
+		})
+	}
+}

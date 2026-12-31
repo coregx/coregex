@@ -280,3 +280,67 @@ func BenchmarkByteClasses_Representatives(b *testing.B) {
 		_ = bc.Representatives()
 	}
 }
+
+func TestAddLook_ByteClasses(t *testing.T) {
+	isASCIIWord := func(b byte) bool {
+		return (b >= '0' && b <= '9') ||
+			(b >= 'A' && b <= 'Z') ||
+			b == '_' ||
+			(b >= 'a' && b <= 'z')
+	}
+
+	buildWithLook := func(look Look, repeat int) *ByteClasses {
+		b := NewBuilder()
+		m := b.AddMatch()
+		cur := m
+		for i := 0; i < repeat; i++ {
+			cur = b.AddLook(look, cur)
+		}
+		b.SetStarts(cur, cur)
+		n, err := b.Build()
+		if err != nil {
+			t.Fatalf("Build(%v) failed: %v", look, err)
+		}
+		return n.ByteClasses()
+	}
+
+	tests := []struct {
+		name      string
+		look      Look
+		wantAlpha int
+		pred      func(byte) bool
+	}{
+		{"LookStartText", LookStartText, 1, nil},
+		{"LookEndText", LookEndText, 1, nil},
+		{"LookStartLine", LookStartLine, 3, func(b byte) bool { return b == '\n' }},
+		{"LookEndLine", LookEndLine, 3, func(b byte) bool { return b == '\n' }},
+		{"LookWordBoundary", LookWordBoundary, 9, isASCIIWord},
+		{"LookNoWordBoundary", LookNoWordBoundary, 9, isASCIIWord},
+		{"LookInvalidUTF8", LookInvalidUTF8, 14, nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bc1 := buildWithLook(tt.look, 1)
+			bc2 := buildWithLook(tt.look, 3)
+
+			if got := bc1.AlphabetLen(); got != tt.wantAlpha {
+				t.Errorf("AlphabetLen() = %d, want %d", got, tt.wantAlpha)
+			}
+			// Repeated AddLook registrations must be idempotent.
+			if *bc1 != *bc2 {
+				t.Errorf("repeated AddLook(%v) changed ByteClasses", tt.look)
+			}
+			if tt.pred != nil {
+				for a := 0; a < 256; a++ {
+					for c := a + 1; c < 256; c++ {
+						if bc1.Get(byte(a)) == bc1.Get(byte(c)) && tt.pred(byte(a)) != tt.pred(byte(c)) {
+							t.Fatalf("bytes 0x%02X (%q) and 0x%02X (%q) share class %d but disagree on assertion predicate",
+								a, byte(a), c, byte(c), bc1.Get(byte(a)))
+						}
+					}
+				}
+			}
+		})
+	}
+}
