@@ -1,6 +1,8 @@
 package meta
 
 import (
+	"fmt"
+	"regexp"
 	"testing"
 )
 
@@ -389,5 +391,89 @@ func TestReverseInner_BidirectionalSearch(t *testing.T) {
 				t.Errorf("IsMatch(%q) = %v, want %v", tt.haystack, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestReverseInnerCandidateBounds requires this strategy so a change in
+// dispatch cannot hide a regression in either half of the split search.
+func TestReverseInnerCandidateBounds(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, input string
+		at             int
+	}{
+		{`.*((foo)X|(food)Y).*`, "foo\nfoodY", 0},
+		{`.*((foo)X|(food)Y).*`, "skipfoo\nfoodY", 4},
+		{`.*((foo)X|(food)Y\n).*`, "fooXfoodY\nq", 0},
+		{`.*((foo)X.+\n|(food)Y).*`, "fooXfoodY\nq", 0},
+		{`.*foo(?:X.+|dY)`, "fooXfoodYx", 0},
+		{`[A-Z]+((foo)X|(food)Y).*`, "Afoo\nfoodY", 0},
+		{`[A-Z]+((foo)X|(food)Y).*`, "Afoo\nBfoodY", 0},
+		{`(?s).*((foo)X|(food)Y).*`, "foo", 0},
+		{`(?s).*((foo)X|(food)Y).*`, "fooXfoo", 4},
+		{`(?s).*((foo)X|(food)Y).*`, "skipfoo\nfoodY", 4},
+		{`.*?foo([a-z]+?)`, "xfooabc\nyfoodef", 0},
+		{`.*?foo([a-z]+?)`, "xfooabc\nyfoodef", 8},
+		{`.*foo(.*?)`, "fooabcfoodef", 0},
+		{`(?s).*?foo(.*?)`, "fooabcfoodef", 0},
+	} {
+		t.Run(fmt.Sprintf("%s/%q/at=%d", tc.pattern, tc.input, tc.at), func(t *testing.T) {
+			engine, err := Compile(tc.pattern)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if engine.Strategy() != UseReverseInner {
+				t.Fatalf("strategy = %v, want UseReverseInner", engine.Strategy())
+			}
+			std := regexp.MustCompile(tc.pattern)
+			input := []byte(tc.input)
+			checkReverseInnerBounds(t, engine, std, input, tc.at, false)
+			engine.SetLongest(true)
+			std.Longest()
+			checkReverseInnerBounds(t, engine, std, input, tc.at, true)
+		})
+	}
+}
+
+func checkReverseInnerBounds(t *testing.T, engine *Engine, std *regexp.Regexp, input []byte, at int, longest bool) {
+	t.Helper()
+	want := std.FindIndex(input[at:])
+	if want != nil {
+		want[0] += at
+		want[1] += at
+	}
+	check := func(method string, start, end int, found bool) {
+		t.Helper()
+		if found != (want != nil) || found && (start != want[0] || end != want[1]) {
+			t.Errorf("%s (longest=%v) = (%d,%d,%v), want %v", method, longest, start, end, found, want)
+		}
+	}
+	checkMatch := func(method string, m *Match) {
+		t.Helper()
+		if m == nil {
+			check(method, -1, -1, false)
+			return
+		}
+		check(method, m.Start(), m.End(), true)
+	}
+	if at == 0 {
+		if engine.IsMatch(input) != (want != nil) {
+			t.Errorf("IsMatch (longest=%v) disagrees with %v", longest, want)
+		}
+		checkMatch("Find", engine.Find(input))
+		start, end, ok := engine.FindIndices(input)
+		check("FindIndices", start, end, ok)
+	}
+	checkMatch("FindAt", engine.FindAt(input, at))
+	start, end, ok := engine.FindIndicesAt(input, at)
+	check("FindIndicesAt", start, end, ok)
+
+	state := engine.getSearchState()
+	defer engine.putSearchState(state)
+	start, end, ok = engine.findIndicesAtWithState(input, at, state)
+	check("findIndicesAtWithState", start, end, ok)
+	if !longest {
+		s := engine.reverseInnerSearcher
+		start, end, ok = s.FindIndicesAtWithCaches(input, at, state.stratFwdCache, state.stratRevCache)
+		check("FindIndicesAtWithCaches", start, end, ok)
 	}
 }

@@ -248,7 +248,8 @@ func (c *Compiler) compileLiteral(re *syntax.Regexp) (start, end StateID, err er
 
 	for _, r := range runes {
 		switch {
-		case r == '\uFFFD' && !foldCase:
+		// U+FFFD also matches a single malformed byte, even under (?i).
+		case r == '\uFFFD':
 			nextState, err := c.compileRuneFFFD(prev, &first)
 			if err != nil {
 				return InvalidState, InvalidState, err

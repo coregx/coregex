@@ -109,10 +109,10 @@ func TestDetectAccelFromCachedZeroExitClasses(t *testing.T) {
 	}
 }
 
-// --- searchEarliestMatchAnchored tests ---
+// --- IsMatchAtAnchored tests ---
 
 // TestSearchEarliestMatchAnchoredCacheClear tests the cache-clear recovery path
-// in searchEarliestMatchAnchored by using a tiny cache.
+// in IsMatchAtAnchored by using a tiny cache.
 func TestSearchEarliestMatchAnchoredCacheClear(t *testing.T) {
 	// Use minimal cache to force cache clears
 	config := DefaultConfig().WithMaxStates(3).WithMaxCacheClears(10)
@@ -131,23 +131,40 @@ func TestSearchEarliestMatchAnchoredCacheClear(t *testing.T) {
 	// Input that should match and exercises cache clearing path
 	input := []byte("abc123")
 
-	// Create a prefilter pointing to 'a'
-	seq := literal.NewSeq(literal.NewLiteral([]byte("a"), false))
-	pf := prefilter.NewBuilder(seq, nil).Build()
-	if pf != nil {
-		d.prefilter = pf
+	if !d.IsMatchAtAnchored(cache, input, 0) {
+		t.Error("lost anchored match with a small cache")
 	}
+	if d.IsMatchAtAnchored(cache, []byte("abc!abc123"), 0) {
+		t.Error("anchored search accepted a later match")
+	}
+}
 
-	// IsMatch exercises searchEarliestMatchAnchored via isMatchWithPrefilter.
-	// The key goal is exercising the cache-clear path without panicking.
-	// With tiny cache, NFA fallback may or may not match depending on internal state.
-	got := d.IsMatch(cache, input)
-	t.Logf("IsMatch with tiny cache (cache-clear path exercised) = %v", got)
-
-	// Also exercise with a slightly larger input to ensure more cache clears
-	largeInput := []byte(strings.Repeat("a", 20) + "123")
-	got2 := d.IsMatch(cache, largeInput)
-	t.Logf("IsMatch with larger input = %v", got2)
+// Force fallback while resolving the alternatives after "foo". The suffix
+// at the second candidate must never validate the first.
+func TestAnchoredCandidateFallback(t *testing.T) {
+	n, err := nfa.NewDefaultCompiler().Compile(`(foo)X|(food)Y`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.DeterminizationLimit = 1
+	d, err := CompileWithConfig(n, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := d.NewCache()
+	input := []byte("!foo\nfoodY")
+	for _, tc := range []struct{ at, end int }{{1, -1}, {5, len(input)}} {
+		if got := d.SearchAtAnchored(cache, input, tc.at); got != tc.end {
+			t.Errorf("SearchAtAnchored at %d = %d, want %d", tc.at, got, tc.end)
+		}
+		if got := d.IsMatchAtAnchored(cache, input, tc.at); got != (tc.end >= 0) {
+			t.Errorf("IsMatchAtAnchored at %d = %v, want %v", tc.at, got, tc.end >= 0)
+		}
+	}
+	if cache.pikevm == nil {
+		t.Fatal("expected the DFA to fall back to PikeVM")
+	}
 }
 
 // TestSearchEarliestMatchAnchoredStartPastEnd tests boundary: startPos > len(haystack).
@@ -158,15 +175,15 @@ func TestSearchEarliestMatchAnchoredStartPastEnd(t *testing.T) {
 	}
 	cache := d.NewCache()
 
-	// Directly call searchEarliestMatchAnchored with startPos past end
-	got := d.searchEarliestMatchAnchored(cache, []byte("abc"), 10)
+	// Directly call IsMatchAtAnchored with startPos past end
+	got := d.IsMatchAtAnchored(cache, []byte("abc"), 10)
 	if got {
-		t.Error("searchEarliestMatchAnchored should return false when startPos > len")
+		t.Error("IsMatchAtAnchored should return false when startPos > len")
 	}
 }
 
 // TestSearchEarliestMatchAnchoredWordBoundary tests the word boundary check
-// path in searchEarliestMatchAnchored.
+// path in IsMatchAtAnchored.
 func TestSearchEarliestMatchAnchoredWordBoundary(t *testing.T) {
 	d, err := CompilePattern(`\bfoo\b`)
 	if err != nil {
@@ -182,14 +199,15 @@ func TestSearchEarliestMatchAnchoredWordBoundary(t *testing.T) {
 	}{
 		{"match at word boundary", " foo ", 1, true},
 		{"no boundary in middle", "xfoox", 1, false},
+		{"preceding byte matters", "xfoo foo", 1, false},
 		{"at start of input", "foo bar", 0, true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := d.searchEarliestMatchAnchored(cache, []byte(tt.input), tt.at)
+			got := d.IsMatchAtAnchored(cache, []byte(tt.input), tt.at)
 			if got != tt.want {
-				t.Errorf("searchEarliestMatchAnchored(%q, %d) = %v, want %v",
+				t.Errorf("IsMatchAtAnchored(%q, %d) = %v, want %v",
 					tt.input, tt.at, got, tt.want)
 			}
 		})
@@ -218,8 +236,12 @@ func TestSearchAtAnchoredCacheClearRecovery(t *testing.T) {
 	// Input with many distinct characters to exercise cache clearing.
 	// The key goal is exercising the cache-clear recovery path without panicking.
 	input := []byte("abcdef12345")
-	got := d.SearchAtAnchored(cache, input, 0)
-	t.Logf("SearchAtAnchored with small cache = %d", got)
+	if got := d.SearchAtAnchored(cache, input, 0); got != len(input) {
+		t.Errorf("SearchAtAnchored with small cache = %d, want %d", got, len(input))
+	}
+	if got := d.SearchAtAnchored(cache, []byte("!abc!abc123"), 1); got != -1 {
+		t.Errorf("SearchAtAnchored accepted a later match ending at %d", got)
+	}
 
 	// Verify the function does not panic with various inputs
 	_ = d.SearchAtAnchored(cache, []byte("x1"), 0)
