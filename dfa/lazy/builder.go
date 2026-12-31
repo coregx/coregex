@@ -455,22 +455,21 @@ func (b *Builder) containsMatchState(states []nfa.StateID) bool {
 // This is called after the main search loop when we've exhausted input
 // but might still have pending word boundary assertions that could match.
 func (b *Builder) CheckEOIMatch(states []nfa.StateID, isFromWord bool) bool {
-	// At EOI, "next" byte is non-word, so:
-	// - \b is satisfied if isFromWord is true (transition from word to non-word)
-	// - \B is satisfied if isFromWord is false (staying in non-word)
-	wordBoundarySatisfied := isFromWord
-
-	// Resolve word boundary assertions
-	resolved := b.resolveWordBoundaries(states, wordBoundarySatisfied)
-
-	// Also check end-of-text assertions (\z, $)
-	// At EOI, both are satisfied
+	// At EOI, both \z and $ are satisfied, and the conceptual "next" byte is
+	// non-word, so:
+	// - \b is satisfied if isFromWord is true (word -> non-word)
+	// - \B is satisfied if isFromWord is false (non-word -> non-word)
+	//
+	// Resolve all EOI look assertions in a single epsilon closure so chains in
+	// any order (e.g. a$\b, a\b$, a$\b$) are evaluated consistently.
 	lookHave := LookSetForEOI()
+	if isFromWord {
+		lookHave |= LookWordBoundary
+	} else {
+		lookHave |= LookNoWordBoundary
+	}
 
-	// Expand with end-of-text assertions
-	final := b.epsilonClosure(resolved, lookHave)
-
-	// Check if any resulting state is a match
+	final := b.epsilonClosure(states, lookHave)
 	return b.containsMatchState(final)
 }
 

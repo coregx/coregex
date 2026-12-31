@@ -154,22 +154,14 @@ func (d *DFA) Find(cache *DFACache, haystack []byte) int {
 // Unlike Find, it takes the FULL haystack and a starting position, so assertions
 // like ^ correctly check against the original input start, not a sliced position.
 func (d *DFA) FindAt(cache *DFACache, haystack []byte, at int) int {
-	if at > len(haystack) {
+	if at < 0 || at > len(haystack) {
 		return -1
 	}
 
 	if at == len(haystack) {
-		// At end of input - check if empty string matches
-		if d.matchesEmpty(cache) {
+		// At end of input - check if empty string matches with full haystack context
+		if d.matchesEmptyAt(cache, haystack, at) {
 			return at
-		}
-		return -1
-	}
-
-	if len(haystack) == 0 {
-		// Check if empty string matches
-		if d.matchesEmpty(cache) {
-			return 0
 		}
 		return -1
 	}
@@ -192,20 +184,13 @@ func (d *DFA) FindAt(cache *DFACache, haystack []byte, at int) int {
 // (e.g., via reverse search) and needs forward DFA scan for greedy matching.
 // Unlike FindAt, this always uses direct DFA search, avoiding prefilter overhead.
 func (d *DFA) SearchAt(cache *DFACache, haystack []byte, at int) int {
-	if at > len(haystack) {
+	if at < 0 || at > len(haystack) {
 		return -1
 	}
 
 	if at == len(haystack) {
-		if d.matchesEmpty(cache) {
+		if d.matchesEmptyAt(cache, haystack, at) {
 			return at
-		}
-		return -1
-	}
-
-	if len(haystack) == 0 {
-		if d.matchesEmpty(cache) {
-			return 0
 		}
 		return -1
 	}
@@ -221,20 +206,13 @@ func (d *DFA) SearchAt(cache *DFACache, haystack []byte, at int) int {
 // requires the match to begin exactly at position 'at' (no implicit (?s:.)*? prefix).
 // This is used by ReverseSuffix after finding match start via reverse DFA.
 func (d *DFA) SearchAtAnchored(cache *DFACache, haystack []byte, at int) int {
-	if at > len(haystack) {
+	if at < 0 || at > len(haystack) {
 		return -1
 	}
 
 	if at == len(haystack) {
-		if d.matchesEmpty(cache) {
+		if d.matchesEmptyAt(cache, haystack, at) {
 			return at
-		}
-		return -1
-	}
-
-	if len(haystack) == 0 {
-		if d.matchesEmpty(cache) {
-			return 0
 		}
 		return -1
 	}
@@ -340,20 +318,13 @@ func (d *DFA) SearchAtAnchored(cache *DFACache, haystack []byte, at int) int {
 // then reverse DFA finds the exact start. Leftmost-longest would over-extend
 // past the first match for patterns like "[^"]*" on input with multiple matches.
 func (d *DFA) SearchFirstAt(cache *DFACache, haystack []byte, at int) int {
-	if at > len(haystack) {
+	if at < 0 || at > len(haystack) {
 		return -1
 	}
 
 	if at == len(haystack) {
-		if d.matchesEmpty(cache) {
+		if d.matchesEmptyAt(cache, haystack, at) {
 			return at
-		}
-		return -1
-	}
-
-	if len(haystack) == 0 {
-		if d.matchesEmpty(cache) {
-			return 0
 		}
 		return -1
 	}
@@ -558,11 +529,12 @@ func (d *DFA) IsMatch(cache *DFACache, haystack []byte) bool {
 // This is O(k) where k is the distance to the first match, vs FindAt's O(n)
 // which always scans for the longest match.
 func (d *DFA) IsMatchAt(cache *DFACache, haystack []byte, at int) bool {
-	if at >= len(haystack) {
-		if at == len(haystack) {
-			return d.matchesEmpty(cache)
-		}
+	if at < 0 || at > len(haystack) {
 		return false
+	}
+
+	if at == len(haystack) {
+		return d.matchesEmptyAt(cache, haystack, at)
 	}
 
 	return d.searchEarliestMatch(cache, haystack, at)
@@ -1728,6 +1700,16 @@ func (d *DFA) matchesEmpty(cache *DFACache) bool {
 	// Fall back to NFA for empty match check (handles word boundaries, etc.)
 	start, end, matched := d.fallbackPikeVM(cache).Search([]byte{})
 	return matched && start == 0 && end == 0
+}
+
+// matchesEmptyAt checks if the pattern matches an empty string at position 'at'
+// within haystack, preserving look-around context (such as \b, \B, ^, $).
+func (d *DFA) matchesEmptyAt(cache *DFACache, haystack []byte, at int) bool {
+	if len(haystack) == 0 && at == 0 {
+		return d.matchesEmpty(cache)
+	}
+	start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, at)
+	return matched && start == at && end == at
 }
 
 // tryDetectAccelerationWithCache attempts acceleration detection using flatTrans.
