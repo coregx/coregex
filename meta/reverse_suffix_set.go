@@ -163,6 +163,7 @@ func (s *ReverseSuffixSetSearcher) FindAt(haystack []byte, at int) *Match {
 
 	searchStart := at
 	minStart := at // Anti-quadratic guard
+	var lenBuf [32]int
 	for {
 		// Find next suffix candidate starting from searchStart
 		pos := s.prefilter.Find(haystack, searchStart)
@@ -170,9 +171,10 @@ func (s *ReverseSuffixSetSearcher) FindAt(haystack []byte, at int) *Match {
 			return nil
 		}
 
-		// Get the length of the matched suffix literal
-		suffixLen := s.getSuffixLen(haystack, pos)
-		if suffixLen == 0 {
+		// Collect all distinct matching suffix lengths at pos (longest first),
+		// so overlapping alternatives like (x+foo|foobar) try every candidate.
+		matchLens := s.matchingSuffixLens(haystack, pos, lenBuf[:0])
+		if len(matchLens) == 0 {
 			searchStart = pos + 1
 			if searchStart >= len(haystack) {
 				return nil
@@ -180,15 +182,11 @@ func (s *ReverseSuffixSetSearcher) FindAt(haystack []byte, at int) *Match {
 			continue
 		}
 
-		suffixEnd := pos + suffixLen
-		if suffixEnd > len(haystack) {
-			suffixEnd = len(haystack)
-		}
-
 		// For unanchored patterns, .* cannot cross \n boundaries.
 		// Match starts at the beginning of the line containing the suffix.
 		// For greedy semantics, find the LAST suffix on this line.
 		if s.matchStartZero {
+			suffixEnd := min(pos+matchLens[0], len(haystack))
 			matchStart := lineStartBefore(haystack, at, pos)
 			// Find line end
 			lineEndRel := bytes.IndexByte(haystack[pos:], '\n')
@@ -206,10 +204,9 @@ func (s *ReverseSuffixSetSearcher) FindAt(haystack []byte, at int) *Match {
 				if nextPos == -1 || nextPos >= lineEnd {
 					break
 				}
-				nextLen := s.getSuffixLen(haystack, nextPos)
-				if nextLen > 0 {
-					nextEnd := nextPos + nextLen
-					if nextEnd <= lineEnd {
+				nextLens := s.matchingSuffixLens(haystack, nextPos, lenBuf[:0])
+				if len(nextLens) > 0 {
+					if nextEnd := nextPos + nextLens[0]; nextEnd <= lineEnd {
 						lastSuffixEnd = nextEnd
 					}
 				}
@@ -218,28 +215,33 @@ func (s *ReverseSuffixSetSearcher) FindAt(haystack []byte, at int) *Match {
 			return NewMatch(matchStart, lastSuffixEnd, haystack)
 		}
 
-		// Use reverse DFA with anti-quadratic guard to find match start
-		matchStart := s.reverseDFA.SearchReverseLimited(revCache, haystack, at, suffixEnd, minStart)
-		if matchStart >= 0 {
-			start, end, found := s.forwardEnd(haystack, matchStart)
-			if found {
-				return NewMatch(start, end, haystack)
+		// Try reverse verification for each matching suffix length at pos.
+		maxSuffixEnd := minStart
+		for _, suffixLen := range matchLens {
+			suffixEnd := min(pos+suffixLen, len(haystack))
+			matchStart := s.reverseDFA.SearchReverseLimited(revCache, haystack, at, suffixEnd, minStart)
+			if matchStart >= 0 {
+				start, end, found := s.forwardEnd(haystack, matchStart)
+				if found {
+					return NewMatch(start, end, haystack)
+				}
+				return nil
 			}
-			return nil
-		}
-		if matchStart == lazy.SearchReverseLimitedQuadratic {
-			// Quadratic behavior detected - fall back to PikeVM
-			start, end, found := s.pikevms.searchAt(haystack, at)
-			if found {
-				return NewMatch(start, end, haystack)
+			if matchStart == lazy.SearchReverseLimitedQuadratic {
+				// Quadratic behavior detected - fall back to PikeVM
+				start, end, found := s.pikevms.searchAt(haystack, at)
+				if found {
+					return NewMatch(start, end, haystack)
+				}
+				return nil
 			}
-			return nil
+			if suffixEnd > maxSuffixEnd {
+				maxSuffixEnd = suffixEnd
+			}
 		}
 
-		// Update anti-quadratic guard
-		if suffixEnd > minStart {
-			minStart = suffixEnd
-		}
+		// Update anti-quadratic guard after checking all lengths at pos
+		minStart = maxSuffixEnd
 
 		searchStart = pos + 1
 		if searchStart >= len(haystack) {
@@ -274,6 +276,7 @@ func (s *ReverseSuffixSetSearcher) findIndicesAtImpl(haystack []byte, at int, re
 
 	searchStart := at
 	minStart := at // Anti-quadratic guard
+	var lenBuf [32]int
 	for {
 		// Find next suffix candidate starting from searchStart
 		pos := s.prefilter.Find(haystack, searchStart)
@@ -281,9 +284,8 @@ func (s *ReverseSuffixSetSearcher) findIndicesAtImpl(haystack []byte, at int, re
 			return -1, -1, false
 		}
 
-		// Get the length of the matched suffix literal
-		suffixLen := s.getSuffixLen(haystack, pos)
-		if suffixLen == 0 {
+		matchLens := s.matchingSuffixLens(haystack, pos, lenBuf[:0])
+		if len(matchLens) == 0 {
 			searchStart = pos + 1
 			if searchStart >= len(haystack) {
 				return -1, -1, false
@@ -291,15 +293,11 @@ func (s *ReverseSuffixSetSearcher) findIndicesAtImpl(haystack []byte, at int, re
 			continue
 		}
 
-		suffixEnd := pos + suffixLen
-		if suffixEnd > len(haystack) {
-			suffixEnd = len(haystack)
-		}
-
 		// For unanchored patterns, .* cannot cross \n boundaries.
 		// Match starts at the beginning of the line containing the suffix.
 		// For greedy semantics, find the LAST suffix on this line.
 		if s.matchStartZero {
+			suffixEnd := min(pos+matchLens[0], len(haystack))
 			matchStart := lineStartBefore(haystack, at, pos)
 			lineEndRel := bytes.IndexByte(haystack[pos:], '\n')
 			var lineEnd int
@@ -315,10 +313,9 @@ func (s *ReverseSuffixSetSearcher) findIndicesAtImpl(haystack []byte, at int, re
 				if nextPos == -1 || nextPos >= lineEnd {
 					break
 				}
-				nextLen := s.getSuffixLen(haystack, nextPos)
-				if nextLen > 0 {
-					nextEnd := nextPos + nextLen
-					if nextEnd <= lineEnd {
+				nextLens := s.matchingSuffixLens(haystack, nextPos, lenBuf[:0])
+				if len(nextLens) > 0 {
+					if nextEnd := nextPos + nextLens[0]; nextEnd <= lineEnd {
 						lastSuffixEnd = nextEnd
 					}
 				}
@@ -327,20 +324,24 @@ func (s *ReverseSuffixSetSearcher) findIndicesAtImpl(haystack []byte, at int, re
 			return matchStart, lastSuffixEnd, true
 		}
 
-		// Use reverse DFA with anti-quadratic guard to find match start
-		matchStart := s.reverseDFA.SearchReverseLimited(revCache, haystack, at, suffixEnd, minStart)
-		if matchStart >= 0 {
-			return s.forwardEnd(haystack, matchStart)
-		}
-		if matchStart == lazy.SearchReverseLimitedQuadratic {
-			// Quadratic behavior detected - fall back to PikeVM
-			return s.pikevms.searchAt(haystack, at)
+		maxSuffixEnd := minStart
+		for _, suffixLen := range matchLens {
+			suffixEnd := min(pos+suffixLen, len(haystack))
+			matchStart := s.reverseDFA.SearchReverseLimited(revCache, haystack, at, suffixEnd, minStart)
+			if matchStart >= 0 {
+				return s.forwardEnd(haystack, matchStart)
+			}
+			if matchStart == lazy.SearchReverseLimitedQuadratic {
+				// Quadratic behavior detected - fall back to PikeVM
+				return s.pikevms.searchAt(haystack, at)
+			}
+			if suffixEnd > maxSuffixEnd {
+				maxSuffixEnd = suffixEnd
+			}
 		}
 
 		// Update anti-quadratic guard
-		if suffixEnd > minStart {
-			minStart = suffixEnd
-		}
+		minStart = maxSuffixEnd
 
 		searchStart = pos + 1
 		if searchStart >= len(haystack) {
@@ -371,14 +372,15 @@ func (s *ReverseSuffixSetSearcher) IsMatch(haystack []byte) bool {
 
 	start := 0
 	minStart := 0 // Anti-quadratic guard for reverse scans
+	var lenBuf [32]int
 	for {
 		pos := s.prefilter.Find(haystack, start)
 		if pos == -1 {
 			return false
 		}
 
-		suffixLen := s.getSuffixLen(haystack, pos)
-		if suffixLen == 0 {
+		matchLens := s.matchingSuffixLens(haystack, pos, lenBuf[:0])
+		if len(matchLens) == 0 {
 			start = pos + 1
 			if start >= len(haystack) {
 				return false
@@ -386,26 +388,24 @@ func (s *ReverseSuffixSetSearcher) IsMatch(haystack []byte) bool {
 			continue
 		}
 
-		revEnd := pos + suffixLen
-		if revEnd > len(haystack) {
-			revEnd = len(haystack)
-		}
-
-		// Use reverse DFA with anti-quadratic guard to check if pattern matches
-		revResult := s.reverseDFA.SearchReverseLimited(revCache, haystack, 0, revEnd, minStart)
-		if revResult >= 0 {
-			return true
-		}
-		if revResult == lazy.SearchReverseLimitedQuadratic {
-			// Quadratic behavior detected - fall back to PikeVM
-			_, _, matched := s.pikevms.searchAt(haystack, 0)
-			return matched
+		maxRevEnd := minStart
+		for _, suffixLen := range matchLens {
+			revEnd := min(pos+suffixLen, len(haystack))
+			revResult := s.reverseDFA.SearchReverseLimited(revCache, haystack, 0, revEnd, minStart)
+			if revResult >= 0 {
+				return true
+			}
+			if revResult == lazy.SearchReverseLimitedQuadratic {
+				_, _, matched := s.pikevms.searchAt(haystack, 0)
+				return matched
+			}
+			if revEnd > maxRevEnd {
+				maxRevEnd = revEnd
+			}
 		}
 
 		// Update anti-quadratic guard
-		if revEnd > minStart {
-			minStart = revEnd
-		}
+		minStart = maxRevEnd
 
 		start = pos + 1
 		if start >= len(haystack) {
@@ -414,27 +414,27 @@ func (s *ReverseSuffixSetSearcher) IsMatch(haystack []byte) bool {
 	}
 }
 
-// getSuffixLen returns the length of the suffix literal that matched at position pos.
-// This iterates through all suffix literals to find which one matched.
-func (s *ReverseSuffixSetSearcher) getSuffixLen(haystack []byte, pos int) int {
+// matchingSuffixLens appends all distinct lengths of suffix literals matching
+// haystack[pos:] into dst, preserving pattern (alternation) order.
+func (s *ReverseSuffixSetSearcher) matchingSuffixLens(haystack []byte, pos int, dst []int) []int {
+	tail := haystack[pos:]
 	for i := 0; i < s.suffixLiterals.Len(); i++ {
-		lit := s.suffixLiterals.Get(i)
-		litBytes := lit.Bytes
+		litBytes := s.suffixLiterals.Get(i).Bytes
 		litLen := len(litBytes)
-
-		// Check if this literal matches at position pos
-		if pos+litLen <= len(haystack) {
-			match := true
-			for j := 0; j < litLen; j++ {
-				if haystack[pos+j] != litBytes[j] {
-					match = false
-					break
-				}
-			}
-			if match {
-				return litLen
+		if litLen == 0 || !bytes.HasPrefix(tail, litBytes) {
+			continue
+		}
+		dup := false
+		for _, existing := range dst {
+			if existing == litLen {
+				dup = true
+				break
 			}
 		}
+		if dup {
+			continue
+		}
+		dst = append(dst, litLen)
 	}
-	return 0
+	return dst
 }

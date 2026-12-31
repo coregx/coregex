@@ -128,27 +128,42 @@ func New(config ExtractorConfig) *Extractor {
 // Returns empty Seq if no prefix literals can be extracted.
 func (e *Extractor) ExtractPrefixes(re *syntax.Regexp) *Seq {
 	seq := e.extractPrefixes(re, 0)
-	// Optimize for prefilter: if >64 literals (exceeds FatTeddy capacity),
-	// try cascading prefix trim + dedup to fit Teddy.
-	// Inspired by Rust's optimize_for_prefix_by_preference ATTEMPTS table.
-	// Only trim to 3-4 bytes (longer prefixes = fewer false positives).
-	// Falls back to original if trimming doesn't reduce below 64.
-	if seq != nil && seq.Len() > 64 {
-		original := seq.Clone()
-		attempts := [][2]int{{4, 64}, {3, 64}, {2, 64}}
-		for _, a := range attempts {
-			keep, limit := a[0], a[1]
-			if seq.Len() <= limit {
-				break
-			}
-			seq.KeepFirstBytes(keep)
-			seq.Dedup()
+	if seq == nil || seq.Len() <= 64 {
+		return seq
+	}
+	return e.optimizePrefixesForPrefilter(seq)
+}
+
+// optimizePrefixesForPrefilter tries cascading prefix trimming + dedup to fit
+// FatTeddy's 64-pattern capacity while keeping literals conservative when truncated.
+func (e *Extractor) optimizePrefixesForPrefilter(seq *Seq) *Seq {
+	original := seq.Clone()
+	attempts := [][2]int{{4, 64}, {3, 64}, {2, 64}}
+	for _, a := range attempts {
+		keep, limit := a[0], a[1]
+		if seq.Len() <= limit {
+			break
 		}
-		if seq.Len() > 64 {
-			seq = original
+		truncated := hasLiteralLongerThan(seq, keep)
+		seq.KeepFirstBytes(keep)
+		if truncated {
+			e.markAllInexact(seq)
 		}
+		seq.Dedup()
+	}
+	if seq.Len() > 64 {
+		return original
 	}
 	return seq
+}
+
+func hasLiteralLongerThan(seq *Seq, maxLen int) bool {
+	for i := 0; i < seq.Len(); i++ {
+		if len(seq.Get(i).Bytes) > maxLen {
+			return true
+		}
+	}
+	return false
 }
 
 // extractPrefixes is the internal recursive implementation.
@@ -175,10 +190,12 @@ func (e *Extractor) extractPrefixes(re *syntax.Regexp, depth int) *Seq {
 		}
 		// Direct literal: "hello" → ["hello"]
 		bytes := runeSliceToBytes(re.Rune)
+		complete := true
 		if len(bytes) > e.config.MaxLiteralLen {
 			bytes = bytes[:e.config.MaxLiteralLen]
+			complete = false
 		}
-		return NewSeq(NewLiteral(bytes, true))
+		return NewSeq(NewLiteral(bytes, complete))
 
 	case syntax.OpConcat:
 		// Cross-product expansion through the entire concatenation.
@@ -242,60 +259,13 @@ func (e *Extractor) extractPrefixes(re *syntax.Regexp, depth int) *Seq {
 }
 
 // extractPrefixesAlternate extracts prefix literals from an alternation.
-// Collects literals from all branches, applies prefix trimming if over MaxLiterals.
+// Delegates to expandAlternateContribution and normalizes nil to an empty Seq.
 func (e *Extractor) extractPrefixesAlternate(re *syntax.Regexp, depth int) *Seq {
-	crossLimit := e.config.CrossProductLimit
-	if crossLimit <= 0 {
-		crossLimit = 250
+	res := e.expandAlternateContribution(re, depth)
+	if res == nil {
+		return NewSeq()
 	}
-
-	var allLits []Literal
-	overflowed := false
-	for _, sub := range re.Sub {
-		seq := e.extractPrefixes(sub, depth+1)
-		if seq.IsEmpty() {
-			// This branch has no prefix requirement (e.g., .*?, .+, empty match)
-			// Therefore the whole alternation has no prefix requirement
-			return NewSeq()
-		}
-		for i := 0; i < seq.Len(); i++ {
-			allLits = append(allLits, seq.Get(i))
-			if len(allLits) > crossLimit {
-				overflowed = true
-				break
-			}
-		}
-		if overflowed {
-			break
-		}
-	}
-
-	result := NewSeq(allLits...)
-
-	if overflowed || result.Len() > e.config.MaxLiterals {
-		// Trim to 3-byte prefixes + dedup to fit prefilter capacity.
-		// Mark ALL as inexact — prefilter is used for skip-ahead only,
-		// DFA/NFA verifies each candidate.
-		//
-		// Rust does the same: optimize_for_prefix_by_preference trims and deduplicates.
-		// A partial prefilter is much better than no prefilter — DFA with skip-ahead
-		// vs NFA byte-by-byte on 549 states is 100x+ difference on ARM64.
-		result.KeepFirstBytes(3)
-		e.markAllInexact(result)
-		result.Dedup()
-		if result.Len() > e.config.MaxLiterals {
-			result.literals = result.literals[:e.config.MaxLiterals]
-		}
-		// Mark partial coverage when overflow truncated branches.
-		// Prefilter with partial coverage CANNOT be used in candidate loops
-		// (would miss unrepresented branches). Only safe as skip-ahead
-		// inside NFA/DFA engine (Rust approach: PikeVM integrates prefilter).
-		if overflowed {
-			result.partialCoverage = true
-		}
-	}
-
-	return result
+	return res
 }
 
 // extractPrefixesConcat handles cross-product literal expansion for OpConcat.
@@ -388,7 +358,11 @@ func (e *Extractor) concatSubContribution(sub *syntax.Regexp, depth int) *Seq {
 		}
 		// Case-insensitive literal: expand all case-folding variants for cross-product.
 		if sub.Flags&syntax.FoldCase != 0 {
-			return e.expandCaseFoldLiteral(sub.Rune)
+			expanded := e.expandCaseFoldLiteral(sub.Rune)
+			if expanded.IsEmpty() {
+				return nil
+			}
+			return expanded
 		}
 		b := runeSliceToBytes(sub.Rune)
 		return NewSeq(NewLiteral(b, true))
@@ -457,14 +431,30 @@ func (e *Extractor) expandAlternateContribution(alt *syntax.Regexp, depth int) *
 
 	var allLits []Literal
 	overflowed := false
+	partial := false
+	capped := false
 	for _, sub := range alt.Sub {
 		seq := e.extractPrefixes(sub, depth+1)
 		if seq.IsEmpty() {
 			return nil // One branch has no literals, cannot expand
 		}
+		if seq.IsPartialCoverage() {
+			partial = true
+		}
+		if capped {
+			// Already exceeded MaxLiterals even after 3-byte trim + dedup;
+			// continue checking remaining branches for empty-prefix branches in O(N).
+			continue
+		}
 
 		if overflowed {
 			allLits = e.appendTrimmedPrefixes(allLits, seq, crossLimit)
+			if len(allLits) > e.config.MaxLiterals {
+				allLits, capped = e.dedupAndCap(allLits)
+				if capped {
+					partial = true
+				}
+			}
 			continue
 		}
 
@@ -476,10 +466,16 @@ func (e *Extractor) expandAlternateContribution(alt *syntax.Regexp, depth int) *
 			// Just overflowed: trim everything collected so far to 3 bytes
 			overflowed = true
 			allLits = e.trimAndDedup(allLits)
+			if len(allLits) > e.config.MaxLiterals {
+				allLits = allLits[:e.config.MaxLiterals]
+				partial = true
+				capped = true
+			}
 		}
 	}
 
 	result := NewSeq(allLits...)
+	result.partialCoverage = partial
 
 	// Final trimming and dedup
 	if overflowed || result.Len() > e.config.MaxLiterals {
@@ -488,10 +484,26 @@ func (e *Extractor) expandAlternateContribution(alt *syntax.Regexp, depth int) *
 		result.Dedup()
 		if result.Len() > e.config.MaxLiterals {
 			result.literals = result.literals[:e.config.MaxLiterals]
+			result.partialCoverage = true
 		}
 	}
 
 	return result
+}
+
+// dedupAndCap deduplicates allLits and caps it at MaxLiterals, reporting whether
+// any unique entries were dropped.
+func (e *Extractor) dedupAndCap(allLits []Literal) ([]Literal, bool) {
+	trimmed := NewSeq(allLits...)
+	trimmed.Dedup()
+	maxLits := e.config.MaxLiterals
+	if maxLits < 0 {
+		maxLits = 0
+	}
+	if trimmed.Len() > maxLits {
+		return trimmed.literals[:maxLits], true
+	}
+	return trimmed.literals, false
 }
 
 // appendTrimmedPrefixes adds 3-byte trimmed prefixes from seq to allLits,
@@ -560,6 +572,7 @@ func (e *Extractor) handleCrossProductOverflow(s *Seq) *Seq {
 	// If still over MaxLiterals after dedup, truncate the list
 	if s.Len() > e.config.MaxLiterals {
 		s.literals = s.literals[:e.config.MaxLiterals]
+		s.partialCoverage = true
 	}
 	return s
 }
@@ -583,8 +596,6 @@ func (e *Extractor) ExtractSuffixes(re *syntax.Regexp) *Seq {
 }
 
 // extractSuffixes is the internal recursive implementation for suffix extraction.
-//
-//nolint:cyclop // complexity from case-fold expansion and OpWordBoundary handling
 func (e *Extractor) extractSuffixes(re *syntax.Regexp, depth int) *Seq {
 	// Guard against excessive recursion
 	if depth > 100 {
@@ -597,121 +608,29 @@ func (e *Extractor) extractSuffixes(re *syntax.Regexp, depth int) *Seq {
 		if containsRuneError(re.Rune) {
 			return NewSeq()
 		}
-		// Case-insensitive literal: expand case-folding variants
+		// Case-insensitive literal: expand case-folding variants from the suffix end
 		if re.Flags&syntax.FoldCase != 0 {
-			return e.expandCaseFoldLiteral(re.Rune)
+			return e.expandCaseFoldSuffix(re.Rune)
 		}
 		// Direct literal
 		bytes := runeSliceToBytes(re.Rune)
+		complete := true
 		if len(bytes) > e.config.MaxLiteralLen {
 			// For suffix, take the LAST MaxLiteralLen bytes
 			bytes = bytes[len(bytes)-e.config.MaxLiteralLen:]
+			complete = false
 		}
-		return NewSeq(NewLiteral(bytes, true))
+		return NewSeq(NewLiteral(bytes, complete))
 
 	case syntax.OpConcat:
-		// Concatenation: take suffix from LAST sub-expression and extend with preceding literals
-		// This implements the "cross_reverse" operation from rust-regex.
-		//
-		// Example: for `.*\.(txt|log|md)`:
-		//   1. Extract from last part (txt|log|md) → ["txt", "log", "md"]
-		//   2. Cross with preceding "." → [".txt", ".log", ".md"]
-		//   3. Stop at .* (non-literal) → mark as incomplete
-		if len(re.Sub) == 0 {
-			return NewSeq()
-		}
-
-		// Skip trailing anchors and word boundaries ($, \z, \b, \B).
-		// For patterns like `\.php$` or `eval\b`, the last AST element is
-		// an anchor/assertion, but we want to extract from the literal before it.
-		lastIdx := len(re.Sub) - 1
-		for lastIdx >= 0 {
-			op := re.Sub[lastIdx].Op
-			if op != syntax.OpEndLine && op != syntax.OpEndText &&
-				op != syntax.OpWordBoundary && op != syntax.OpNoWordBoundary {
-				break
-			}
-			lastIdx--
-		}
-		if lastIdx < 0 {
-			return NewSeq()
-		}
-
-		// Get suffixes from last non-anchor part
-		suffixes := e.extractSuffixes(re.Sub[lastIdx], depth+1)
-		if suffixes.IsEmpty() {
-			return NewSeq()
-		}
-
-		// Walk backwards through concatenation, extending suffixes with preceding literals
-		for i := lastIdx - 1; i >= 0; i-- {
-			sub := re.Sub[i]
-
-			// Skip word boundaries (zero-width assertions)
-			if sub.Op == syntax.OpWordBoundary || sub.Op == syntax.OpNoWordBoundary {
-				continue
-			}
-
-			// Can only extend with literal sub-expressions (U+FFFD excluded:
-			// it has no single byte encoding)
-			if sub.Op != syntax.OpLiteral || containsRuneError(sub.Rune) {
-				// Non-literal encountered: mark all suffixes as incomplete and stop
-				lits := make([]Literal, suffixes.Len())
-				for j := 0; j < suffixes.Len(); j++ {
-					lit := suffixes.Get(j)
-					lits[j] = NewLiteral(lit.Bytes, false) // Mark as incomplete
-				}
-				return NewSeq(lits...)
-			}
-
-			// Prepend this literal to all suffixes (cross_reverse)
-			prefix := runeSliceToBytes(sub.Rune)
-			lits := make([]Literal, suffixes.Len())
-			for j := 0; j < suffixes.Len(); j++ {
-				lit := suffixes.Get(j)
-				// Create new byte slice: prefix + suffix
-				newBytes := make([]byte, len(prefix)+len(lit.Bytes))
-				copy(newBytes, prefix)
-				copy(newBytes[len(prefix):], lit.Bytes)
-				// Truncate if too long
-				if len(newBytes) > e.config.MaxLiteralLen {
-					// For suffix, keep the last MaxLiteralLen bytes
-					newBytes = newBytes[len(newBytes)-e.config.MaxLiteralLen:]
-				}
-				lits[j] = NewLiteral(newBytes, lit.Complete)
-			}
-			suffixes = NewSeq(lits...)
-
-			// Check size limit
-			if suffixes.Len() > e.config.MaxLiterals {
-				return suffixes
-			}
-		}
-
-		return suffixes
+		return e.extractSuffixesConcat(re, depth)
 
 	case syntax.OpAlternate:
-		// Alternation: union of all alternatives
-		// If ANY alternative has no suffix requirement, the whole alternation has none
-		var allLits []Literal
-		for _, sub := range re.Sub {
-			seq := e.extractSuffixes(sub, depth+1)
-			if seq.IsEmpty() {
-				// This branch has no suffix requirement
-				return NewSeq()
-			}
-			for i := 0; i < seq.Len(); i++ {
-				allLits = append(allLits, seq.Get(i))
-				if len(allLits) >= e.config.MaxLiterals {
-					return NewSeq(allLits...)
-				}
-			}
-		}
-		return NewSeq(allLits...)
+		return e.extractSuffixesAlternate(re, depth)
 
 	case syntax.OpCharClass:
-		// Character class expansion
-		return e.expandCharClass(re)
+		// Character class expansion (truncate from suffix end if needed)
+		return e.expandCharClassDir(re, true)
 
 	case syntax.OpCapture:
 		// Ignore capture, extract from content
@@ -736,6 +655,119 @@ func (e *Extractor) extractSuffixes(re *syntax.Regexp, depth int) *Seq {
 		// OpEmptyMatch, OpWordBoundary, etc.: no extractable suffix
 		return NewSeq()
 	}
+}
+
+// extractSuffixesConcat extracts suffix literals from a concatenation by
+// starting from the last non-anchor sub-expression and prepending preceding
+// case-sensitive literals onto exact suffixes.
+func (e *Extractor) extractSuffixesConcat(re *syntax.Regexp, depth int) *Seq {
+	if len(re.Sub) == 0 {
+		return NewSeq()
+	}
+
+	// Skip trailing anchors and word boundaries ($, \z, \b, \B).
+	// For patterns like `\.php$` or `eval\b`, the last AST element is
+	// an anchor/assertion, but we want to extract from the literal before it.
+	lastIdx := len(re.Sub) - 1
+	for lastIdx >= 0 {
+		op := re.Sub[lastIdx].Op
+		if op != syntax.OpEndLine && op != syntax.OpEndText &&
+			op != syntax.OpWordBoundary && op != syntax.OpNoWordBoundary {
+			break
+		}
+		lastIdx--
+	}
+	if lastIdx < 0 {
+		return NewSeq()
+	}
+
+	// Get suffixes from last non-anchor part
+	suffixes := e.extractSuffixes(re.Sub[lastIdx], depth+1)
+	if suffixes.IsEmpty() {
+		return NewSeq()
+	}
+
+	// Walk backwards through concatenation, extending exact suffixes with preceding literals
+	for i := lastIdx - 1; i >= 0; i-- {
+		if !e.hasAnyExact(suffixes) {
+			break
+		}
+
+		sub := re.Sub[i]
+
+		// Skip word boundaries (zero-width assertions)
+		if sub.Op == syntax.OpWordBoundary || sub.Op == syntax.OpNoWordBoundary {
+			continue
+		}
+
+		// Can only extend with case-sensitive literal sub-expressions
+		// (U+FFFD excluded: it has no single byte encoding; FoldCase excluded:
+		// prepending raw runes would miss other case variants).
+		if sub.Op != syntax.OpLiteral || sub.Flags&syntax.FoldCase != 0 || containsRuneError(sub.Rune) {
+			e.markAllInexact(suffixes)
+			break
+		}
+
+		// Prepend this literal to exact suffixes (cross_reverse)
+		prefix := runeSliceToBytes(sub.Rune)
+		lits := make([]Literal, suffixes.Len())
+		for j := 0; j < suffixes.Len(); j++ {
+			lit := suffixes.Get(j)
+			if !lit.Complete {
+				// Incomplete suffix already has non-literal content or truncation before it
+				lits[j] = lit
+				continue
+			}
+			newBytes := make([]byte, len(prefix)+len(lit.Bytes))
+			copy(newBytes, prefix)
+			copy(newBytes[len(prefix):], lit.Bytes)
+			complete := true
+			if len(newBytes) > e.config.MaxLiteralLen {
+				// For suffix, keep the last MaxLiteralLen bytes
+				newBytes = newBytes[len(newBytes)-e.config.MaxLiteralLen:]
+				complete = false
+			}
+			lits[j] = NewLiteral(newBytes, complete)
+		}
+		next := NewSeq(lits...)
+		next.partialCoverage = suffixes.partialCoverage
+		suffixes = next
+
+		// Check size limit
+		if suffixes.Len() > e.config.MaxLiterals {
+			return suffixes
+		}
+	}
+
+	return suffixes
+}
+
+// extractSuffixesAlternate extracts suffix literals from an alternation.
+// If any branch has no suffix requirement, returns an empty Seq.
+func (e *Extractor) extractSuffixesAlternate(re *syntax.Regexp, depth int) *Seq {
+	var allLits []Literal
+	partial := false
+	for _, sub := range re.Sub {
+		seq := e.extractSuffixes(sub, depth+1)
+		if seq.IsEmpty() {
+			// This branch has no suffix requirement
+			return NewSeq()
+		}
+		if seq.IsPartialCoverage() {
+			partial = true
+		}
+		for i := 0; i < seq.Len(); i++ {
+			if len(allLits) >= e.config.MaxLiterals {
+				res := NewSeq(allLits...)
+				res.partialCoverage = true
+				return res
+			}
+			allLits = append(allLits, seq.Get(i))
+		}
+	}
+	res := NewSeq(allLits...)
+	res.partialCoverage = partial
+	return res
 }
 
 // ExtractInner extracts inner literals (not necessarily prefix/suffix).
@@ -807,12 +839,12 @@ func (e *Extractor) extractInner(re *syntax.Regexp, depth int) *Seq {
 			}
 			partial = partial || seq.IsPartialCoverage()
 			for i := 0; i < seq.Len(); i++ {
-				allLits = append(allLits, seq.Get(i))
 				if len(allLits) >= e.config.MaxLiterals {
 					result := NewSeq(allLits...)
 					result.partialCoverage = true
 					return result
 				}
+				allLits = append(allLits, seq.Get(i))
 			}
 		}
 		result := NewSeq(allLits...)
@@ -861,8 +893,16 @@ func (e *Extractor) extractInner(re *syntax.Regexp, depth int) *Seq {
 // All returned literals are marked as Complete=true because the expanded set covers
 // all possible case foldings — case-sensitive prefilter matching is correct.
 func (e *Extractor) expandCaseFoldLiteral(runes []rune) *Seq {
-	if len(runes) == 0 || containsRuneError(runes) {
+	if len(runes) == 0 || containsRuneError(runes) || e.config.MaxLiterals <= 0 {
 		return NewSeq()
+	}
+
+	// Cap runes to MaxLiteralLen before cross-product expansion: each rune is at
+	// least 1 UTF-8 byte, so runes beyond MaxLiteralLen would be truncated anyway.
+	truncatedLen := false
+	if e.config.MaxLiteralLen > 0 && len(runes) > e.config.MaxLiteralLen {
+		runes = runes[:e.config.MaxLiteralLen]
+		truncatedLen = true
 	}
 
 	// Resolve CrossProductLimit: use default if not set
@@ -871,40 +911,43 @@ func (e *Extractor) expandCaseFoldLiteral(runes []rune) *Seq {
 		crossLimit = 250
 	}
 
-	// Build per-position fold sets
+	// Build per-position fold sets (division guard prevents 32-bit int overflow).
 	foldSets := make([][]rune, len(runes))
 	totalProduct := 1
 	filledCount := 0
+	overflowed := false
 	for i, r := range runes {
 		folds := caseFolds(r)
 		foldSets[i] = folds
 		filledCount = i + 1
-		totalProduct *= len(folds)
-		// Early exit if cross-product would be too large even before trimming
-		if totalProduct > crossLimit {
+		if len(folds) > 1 && totalProduct > crossLimit/len(folds) {
+			overflowed = true
 			break
 		}
+		totalProduct *= len(folds)
 	}
 
 	// If cross-product fits within limits, generate all variants.
 	// Use filledCount (not len(runes)) — early exit may leave trailing nil entries.
-	if totalProduct <= e.config.MaxLiterals && filledCount == len(runes) {
-		return e.generateCaseFoldVariants(foldSets, filledCount)
+	if !overflowed && totalProduct <= e.config.MaxLiterals && filledCount == len(runes) {
+		result := e.generateCaseFoldVariants(foldSets, filledCount, false)
+		if truncatedLen {
+			e.markAllInexact(result)
+		}
+		return result
 	}
 
 	// Cross-product too large: trim to shorter prefix and deduplicate.
 	// Like Rust's optimize_for_prefix_by_preference: find max prefix length
 	// where cross-product fits within MaxLiterals.
-	trimLen := e.findMaxCaseFoldPrefix(foldSets)
+	trimLen := e.findMaxCaseFoldPrefix(foldSets[:filledCount])
 	if trimLen == 0 {
 		return NewSeq()
 	}
 
-	result := e.generateCaseFoldVariants(foldSets[:trimLen], trimLen)
+	result := e.generateCaseFoldVariants(foldSets[:trimLen], trimLen, false)
 	// Trimmed variants are incomplete (don't cover the full literal)
-	for i := range result.literals {
-		result.literals[i].Complete = false
-	}
+	e.markAllInexact(result)
 	result.Dedup()
 	if result.Len() > e.config.MaxLiterals {
 		result.literals = result.literals[:e.config.MaxLiterals]
@@ -913,12 +956,86 @@ func (e *Extractor) expandCaseFoldLiteral(runes []rune) *Seq {
 	return result
 }
 
-// generateCaseFoldVariants generates cross-product of fold sets up to prefixLen runes.
-func (e *Extractor) generateCaseFoldVariants(foldSets [][]rune, prefixLen int) *Seq {
+// expandCaseFoldSuffix expands a case-insensitive literal for suffix extraction.
+// Unlike expandCaseFoldLiteral (which trims from the start for prefixes), this
+// trims from the end so extracted variants are true suffixes of the literal.
+func (e *Extractor) expandCaseFoldSuffix(runes []rune) *Seq {
+	if len(runes) == 0 || containsRuneError(runes) || e.config.MaxLiterals <= 0 {
+		return NewSeq()
+	}
+
+	// Cap runes to the last MaxLiteralLen runes before expanding cross-products
+	// to avoid O(N^2) allocations on long case-insensitive literals with trailing non-letters.
+	truncatedLen := false
+	if e.config.MaxLiteralLen > 0 && len(runes) > e.config.MaxLiteralLen {
+		runes = runes[len(runes)-e.config.MaxLiteralLen:]
+		truncatedLen = true
+	}
+
+	crossLimit := e.config.CrossProductLimit
+	if crossLimit <= 0 {
+		crossLimit = 250
+	}
+
+	// Build per-position fold sets from right to left (suffix end first).
+	foldSets := make([][]rune, len(runes))
+	totalProduct := 1
+	startIdx := len(runes)
+	overflowed := false
+	for i := len(runes) - 1; i >= 0; i-- {
+		folds := caseFolds(runes[i])
+		foldSets[i] = folds
+		startIdx = i
+		if len(folds) > 1 && totalProduct > crossLimit/len(folds) {
+			overflowed = true
+			break
+		}
+		totalProduct *= len(folds)
+	}
+
+	if !overflowed && totalProduct <= e.config.MaxLiterals && startIdx == 0 {
+		result := e.generateCaseFoldVariants(foldSets, len(runes), true)
+		if truncatedLen {
+			e.markAllInexact(result)
+		}
+		return result
+	}
+
+	// Find longest suffix of populated foldSets whose cross-product fits in MaxLiterals.
+	product := 1
+	suffixStart := len(runes)
+	for i := len(runes) - 1; i >= startIdx; i-- {
+		n := len(foldSets[i])
+		if n > 1 && product > e.config.MaxLiterals/n {
+			break
+		}
+		product *= n
+		if product > e.config.MaxLiterals {
+			break
+		}
+		suffixStart = i
+	}
+	suffixLen := len(runes) - suffixStart
+	if suffixLen == 0 {
+		return NewSeq()
+	}
+
+	result := e.generateCaseFoldVariants(foldSets[suffixStart:], suffixLen, true)
+	e.markAllInexact(result)
+	result.Dedup()
+	if result.Len() > e.config.MaxLiterals {
+		result.literals = result.literals[:e.config.MaxLiterals]
+		result.partialCoverage = true
+	}
+	return result
+}
+
+// generateCaseFoldVariants generates cross-product of fold sets up to count runes.
+func (e *Extractor) generateCaseFoldVariants(foldSets [][]rune, count int, isSuffix bool) *Seq {
 	// Start with one empty literal
 	variants := [][]rune{{}}
 
-	for i := 0; i < prefixLen; i++ {
+	for i := 0; i < count; i++ {
 		var next [][]rune
 		for _, prefix := range variants {
 			for _, r := range foldSets[i] {
@@ -934,10 +1051,16 @@ func (e *Extractor) generateCaseFoldVariants(foldSets [][]rune, prefixLen int) *
 	lits := make([]Literal, 0, len(variants))
 	for _, v := range variants {
 		b := runeSliceToBytes(v)
+		complete := true
 		if len(b) > e.config.MaxLiteralLen {
-			b = b[:e.config.MaxLiteralLen]
+			if isSuffix {
+				b = b[len(b)-e.config.MaxLiteralLen:]
+			} else {
+				b = b[:e.config.MaxLiteralLen]
+			}
+			complete = false
 		}
-		lits = append(lits, NewLiteral(b, true))
+		lits = append(lits, NewLiteral(b, complete))
 	}
 	return NewSeq(lits...)
 }
@@ -947,7 +1070,11 @@ func (e *Extractor) generateCaseFoldVariants(foldSets [][]rune, prefixLen int) *
 func (e *Extractor) findMaxCaseFoldPrefix(foldSets [][]rune) int {
 	product := 1
 	for i, folds := range foldSets {
-		product *= len(folds)
+		n := len(folds)
+		if n > 1 && product > e.config.MaxLiterals/n {
+			return i
+		}
+		product *= n
 		if product > e.config.MaxLiterals {
 			return i // Trim to i runes (not including this position)
 		}
@@ -987,6 +1114,10 @@ func caseFolds(r rune) []rune {
 //   - Not a character class
 //   - Class size exceeds MaxClassSize
 func (e *Extractor) expandCharClass(re *syntax.Regexp) *Seq {
+	return e.expandCharClassDir(re, false)
+}
+
+func (e *Extractor) expandCharClassDir(re *syntax.Regexp, isSuffix bool) *Seq {
 	if re.Op != syntax.OpCharClass {
 		return NewSeq()
 	}
@@ -1016,19 +1147,25 @@ func (e *Extractor) expandCharClass(re *syntax.Regexp) *Seq {
 	for i := 0; i < len(re.Rune); i += 2 {
 		lo, hi := re.Rune[i], re.Rune[i+1]
 		for r := lo; r <= hi; r++ {
-			bytes := []byte(string(r))
-			// Truncate if exceeds MaxLiteralLen
-			if len(bytes) > e.config.MaxLiteralLen {
-				bytes = bytes[:e.config.MaxLiteralLen]
-			}
-			lits = append(lits, NewLiteral(bytes, true))
-
-			// Respect MaxLiterals limit
+			// Respect MaxLiterals limit before appending so an exact fit
+			// does not falsely mark partialCoverage.
 			if len(lits) >= e.config.MaxLiterals {
 				result := NewSeq(lits...)
 				result.partialCoverage = true
 				return result
 			}
+			bytes := []byte(string(r))
+			complete := true
+			// Truncate if exceeds MaxLiteralLen
+			if len(bytes) > e.config.MaxLiteralLen {
+				if isSuffix {
+					bytes = bytes[len(bytes)-e.config.MaxLiteralLen:]
+				} else {
+					bytes = bytes[:e.config.MaxLiteralLen]
+				}
+				complete = false
+			}
+			lits = append(lits, NewLiteral(bytes, complete))
 		}
 	}
 

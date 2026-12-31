@@ -176,27 +176,38 @@ func isDotallStar(re *syntax.Regexp) bool {
 	for re.Op == syntax.OpCapture && len(re.Sub) == 1 {
 		re = re.Sub[0]
 	}
-	return re.Op == syntax.OpStar && len(re.Sub) == 1 && re.Sub[0].Op == syntax.OpAnyChar
+	return re.Op == syntax.OpStar && re.Flags&syntax.NonGreedy == 0 &&
+		len(re.Sub) == 1 && re.Sub[0].Op == syntax.OpAnyChar
 }
 
-// endsWithDotallStar reports whether re ends with a dotall .*.
-func endsWithDotallStar(re *syntax.Regexp) bool {
-	if re == nil {
+// isExactInnerFollowedByDotallStar reports whether SuffixAST has the exact form
+// `<exactLiteral>(?s).*` matching innerInfo.Literals verbatim without truncation,
+// case-folding trimming, or unverified suffix parts.
+func isExactInnerFollowedByDotallStar(innerInfo *literal.InnerLiteralInfo) bool {
+	if innerInfo == nil || innerInfo.SuffixAST == nil || innerInfo.Literals == nil ||
+		innerInfo.Literals.Len() != 1 || innerInfo.Literals.IsPartialCoverage() {
 		return false
 	}
-	switch re.Op {
-	case syntax.OpCapture:
-		if len(re.Sub) == 1 {
-			return endsWithDotallStar(re.Sub[0])
-		}
-	case syntax.OpConcat:
-		if len(re.Sub) > 0 {
-			return endsWithDotallStar(re.Sub[len(re.Sub)-1])
-		}
-	default:
-		return isDotallStar(re)
+	cur := innerInfo.SuffixAST
+	for cur.Op == syntax.OpCapture && len(cur.Sub) == 1 {
+		cur = cur.Sub[0]
 	}
-	return false
+	if cur.Op != syntax.OpConcat || len(cur.Sub) != 2 || !isDotallStar(cur.Sub[1]) {
+		return false
+	}
+	inner := cur.Sub[0]
+	for inner.Op == syntax.OpCapture && len(inner.Sub) == 1 {
+		inner = inner.Sub[0]
+	}
+	if inner.Op != syntax.OpLiteral || inner.Flags&syntax.FoldCase != 0 {
+		return false
+	}
+	for _, r := range inner.Rune {
+		if r == 0xFFFD {
+			return false
+		}
+	}
+	return string(innerInfo.Literals.Get(0).Bytes) == string(inner.Rune)
 }
 
 // endsWithUniversalMatch checks if suffix AST ends with .* (greedy any).
@@ -208,8 +219,8 @@ func endsWithUniversalMatch(re *syntax.Regexp) bool {
 
 	switch re.Op {
 	case syntax.OpStar, syntax.OpPlus:
-		// Direct .* or .+
-		if len(re.Sub) == 1 {
+		// Direct greedy .* or .+ (lazy .*? / .+? does NOT consume to end)
+		if re.Flags&syntax.NonGreedy == 0 && len(re.Sub) == 1 {
 			sub := re.Sub[0]
 			if sub.Op == syntax.OpAnyChar || sub.Op == syntax.OpAnyCharNotNL {
 				return true
@@ -392,7 +403,7 @@ func NewReverseInnerSearcher(
 	//   - universalPrefix: .* prefix means match always starts at 0
 	//   - universalSuffix: .* suffix means match always ends at len(haystack)
 	universalSuffix := endsWithUniversalMatch(innerInfo.SuffixAST)
-	universalDotall := isDotallStar(innerInfo.PrefixAST) && endsWithDotallStar(innerInfo.SuffixAST)
+	universalDotall := isDotallStar(innerInfo.PrefixAST) && isExactInnerFollowedByDotallStar(innerInfo)
 	// Check if prefix is only start anchors (^, ^+, etc.) - trivially matches at position 0
 	startAnchored := isStartAnchorOnly(innerInfo.PrefixAST)
 

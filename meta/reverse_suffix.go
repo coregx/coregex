@@ -101,8 +101,12 @@ func NewReverseSuffixSearcher(
 	}
 	suffixLen := len(suffixBytes)
 
-	// Build prefilter from suffix literals
-	builder := prefilter.NewBuilder(nil, suffixLiterals)
+	// Build prefilter from the common suffix itself so candidate pos + suffixLen
+	// always lands at the exact end of the suffix (e.g. for `.*(footxt|bartxt)`,
+	// LCS is "txt" of len 3, whereas matching full "footxt" at pos 0 + 3 would
+	// end mid-literal).
+	lcsSeq := literal.NewSeq(literal.NewLiteral(suffixBytes, false))
+	builder := prefilter.NewBuilder(nil, lcsSeq)
 	pre := builder.Build()
 	if pre == nil {
 		// No prefilter available - cannot use this optimization
@@ -184,56 +188,9 @@ func (s *ReverseSuffixSearcher) Find(haystack []byte) *Match {
 		return nil
 	}
 
-	// For matchStartZero (a non-dotall .* prefix), the leftmost match is on the
-	// line of the FIRST suffix, not the last one (#191); FindAt implements that.
-	if s.matchStartZero {
-		return s.FindAt(haystack, 0)
-	}
-
-	// For bounded wildcards (e.g., \d+\.\d+\.35), find the FIRST suffix
-	// candidate for leftmost match semantics. LastIndex would give rightmost.
-	firstPos := bytes.Index(haystack, s.suffixBytes)
-	if firstPos == -1 {
-		return nil
-	}
-
-	// Acquire caches once for the entire candidate loop
-	revCache := s.revCachePool.Get().(*lazy.DFACache)
-	fwdCache := s.fwdCachePool.Get().(*lazy.DFACache)
-	defer s.revCachePool.Put(revCache)
-	defer s.fwdCachePool.Put(fwdCache)
-
-	// Try each suffix candidate left-to-right until we find a valid match.
-	// This ensures leftmost semantics for multi-wildcard patterns.
-	pos := firstPos
-	for pos >= 0 && pos+s.suffixLen <= len(haystack) {
-		revEnd := pos + s.suffixLen
-
-		// Use reverse DFA to find match START position
-		matchStart := s.reverseDFA.SearchReverse(revCache, haystack, 0, revEnd)
-		if matchStart >= 0 {
-			// Forward verification: get correct greedy match end.
-			matchEnd := s.forwardDFA.SearchAt(fwdCache, haystack, matchStart)
-			if matchEnd >= 0 {
-				return NewMatch(matchStart, matchEnd, haystack)
-			}
-			// DFA failed — fallback to PikeVM
-			start, end, found := s.pikevms.searchAt(haystack, matchStart)
-			if found {
-				return NewMatch(start, end, haystack)
-			}
-		}
-
-		// Try next suffix candidate
-		next := bytes.Index(haystack[pos+1:], s.suffixBytes)
-		if next == -1 {
-			break
-		}
-		pos = pos + 1 + next
-	}
-
-	// No valid match found
-	return nil
+	// Delegate to FindAt(haystack, 0), which handles both matchStartZero and
+	// leftmost candidate scanning with the SearchReverseLimited anti-quadratic guard.
+	return s.FindAt(haystack, 0)
 }
 
 // FindAt searches for a match starting from position 'at' using suffix prefilter + reverse DFA.

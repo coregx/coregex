@@ -40,6 +40,7 @@ var ErrNoMultilinePrefilter = errors.New("no prefilter available for multiline s
 type MultilineReverseSuffixSearcher struct {
 	prefilter    prefilter.Prefilter
 	prefixBytes  []byte    // Prefix literal for fast verification (nil = use DFA)
+	suffixBytes  []byte    // Common suffix literal for non-overlapping greedy line match
 	suffixLen    int       // Length of the suffix literal
 	forwardDFA   *lazy.DFA // Fallback DFA for complex patterns
 	fwdCachePool sync.Pool
@@ -74,8 +75,10 @@ func NewMultilineReverseSuffixSearcher(
 	}
 	suffixLen := len(suffixBytes)
 
-	// Build prefilter from suffix literals
-	builder := prefilter.NewBuilder(nil, suffixLiterals)
+	// Build prefilter from the common suffix itself so candidate positions align
+	// with suffixBytes and suffixLen.
+	lcsSeq := literal.NewSeq(literal.NewLiteral(suffixBytes, false))
+	builder := prefilter.NewBuilder(nil, lcsSeq)
 	pre := builder.Build()
 	if pre == nil {
 		return nil, ErrNoMultilinePrefilter
@@ -90,6 +93,7 @@ func NewMultilineReverseSuffixSearcher(
 	s := &MultilineReverseSuffixSearcher{
 		prefilter:   pre,
 		prefixBytes: nil, // Will be set by SetPrefixLiterals if applicable
+		suffixBytes: suffixBytes,
 		forwardDFA:  forwardDFA,
 		suffixLen:   suffixLen,
 	}
@@ -102,7 +106,7 @@ func NewMultilineReverseSuffixSearcher(
 // SetPrefixLiterals enables fast path verification using prefix literals.
 // Call this after construction if the pattern has a simple structure: ^prefix.*suffix
 func (s *MultilineReverseSuffixSearcher) SetPrefixLiterals(prefixLiterals *literal.Seq) {
-	if prefixLiterals != nil && !prefixLiterals.IsEmpty() {
+	if prefixLiterals != nil && !prefixLiterals.IsEmpty() && !prefixLiterals.IsPartialCoverage() {
 		// Get the longest common prefix for verification
 		s.prefixBytes = prefixLiterals.LongestCommonPrefix()
 	}
@@ -135,6 +139,27 @@ func (s *MultilineReverseSuffixSearcher) verifyPrefix(haystack []byte, at int) b
 		return false
 	}
 	return bytes.HasPrefix(haystack[at:], s.prefixBytes)
+}
+
+// fastMatchOnLine verifies prefixBytes at lineStart and finds the rightmost
+// non-overlapping suffixBytes occurrence on the same line (greedy .* semantics).
+func (s *MultilineReverseSuffixSearcher) fastMatchOnLine(haystack []byte, lineStart, suffixPos int) (int, bool) {
+	if !s.verifyPrefix(haystack, lineStart) {
+		return 0, false
+	}
+	afterPrefix := lineStart + len(s.prefixBytes)
+	lineEnd := len(haystack)
+	if nl := bytes.IndexByte(haystack[suffixPos:], '\n'); nl >= 0 {
+		lineEnd = suffixPos + nl
+	}
+	if afterPrefix > lineEnd {
+		return 0, false
+	}
+	lastIdx := bytes.LastIndex(haystack[afterPrefix:lineEnd], s.suffixBytes)
+	if lastIdx < 0 {
+		return 0, false
+	}
+	return afterPrefix + lastIdx + s.suffixLen, true
 }
 
 // Find searches using suffix literal prefilter + line-aware verification.
@@ -171,11 +196,11 @@ func (s *MultilineReverseSuffixSearcher) Find(haystack []byte) *Match {
 
 		// Fast path: simple prefix verification (just byte comparison)
 		if len(s.prefixBytes) > 0 {
-			if s.verifyPrefix(haystack, lineStart) {
+			if end, ok := s.fastMatchOnLine(haystack, lineStart, suffixPos); ok {
 				// Match found! No DFA needed.
-				return NewMatch(lineStart, suffixPos+s.suffixLen, haystack)
+				return NewMatch(lineStart, end, haystack)
 			}
-			// Prefix doesn't match at this line start.
+			// Prefix doesn't match or no non-overlapping suffix on this line.
 			// Optimization: skip to next line - all other candidates on this line
 			// will have the same lineStart and will also fail.
 			nextLine := bytes.IndexByte(haystack[suffixPos:], '\n')
@@ -191,8 +216,12 @@ func (s *MultilineReverseSuffixSearcher) Find(haystack []byte) *Match {
 			if end >= 0 {
 				return NewMatch(lineStart, end, haystack)
 			}
-			// Move past this suffix candidate
-			pos = suffixPos + 1
+			// Anchored check at lineStart ruled out the entire line; skip to next line.
+			nextLine := bytes.IndexByte(haystack[suffixPos:], '\n')
+			if nextLine == -1 {
+				return nil
+			}
+			pos = suffixPos + nextLine + 1
 		}
 
 		if pos >= len(haystack) {
@@ -230,8 +259,8 @@ func (s *MultilineReverseSuffixSearcher) FindAt(haystack []byte, at int) *Match 
 
 		// Fast path: simple prefix verification
 		if len(s.prefixBytes) > 0 {
-			if s.verifyPrefix(haystack, lineStart) {
-				return NewMatch(lineStart, suffixPos+s.suffixLen, haystack)
+			if end, ok := s.fastMatchOnLine(haystack, lineStart, suffixPos); ok {
+				return NewMatch(lineStart, end, haystack)
 			}
 			// Prefix doesn't match - skip to next line
 			nextLine := bytes.IndexByte(haystack[suffixPos:], '\n')
@@ -247,8 +276,11 @@ func (s *MultilineReverseSuffixSearcher) FindAt(haystack []byte, at int) *Match 
 			if end >= 0 {
 				return NewMatch(lineStart, end, haystack)
 			}
-			// Move past this suffix candidate
-			pos = suffixPos + 1
+			nextLine := bytes.IndexByte(haystack[suffixPos:], '\n')
+			if nextLine == -1 {
+				return nil
+			}
+			pos = suffixPos + nextLine + 1
 		}
 
 		if pos >= len(haystack) {
@@ -296,8 +328,8 @@ func (s *MultilineReverseSuffixSearcher) findIndicesAtImpl(haystack []byte, at i
 
 		// Fast path: simple prefix verification
 		if len(s.prefixBytes) > 0 {
-			if s.verifyPrefix(haystack, lineStart) {
-				return lineStart, suffixPos + s.suffixLen, true
+			if end, ok := s.fastMatchOnLine(haystack, lineStart, suffixPos); ok {
+				return lineStart, end, true
 			}
 			// Prefix doesn't match - skip to next line
 			nextLine := bytes.IndexByte(haystack[suffixPos:], '\n')
@@ -311,8 +343,11 @@ func (s *MultilineReverseSuffixSearcher) findIndicesAtImpl(haystack []byte, at i
 			if endPos >= 0 {
 				return lineStart, endPos, true
 			}
-			// Move past this suffix candidate
-			pos = suffixPos + 1
+			nextLine := bytes.IndexByte(haystack[suffixPos:], '\n')
+			if nextLine == -1 {
+				return -1, -1, false
+			}
+			pos = suffixPos + nextLine + 1
 		}
 
 		if pos >= len(haystack) {
@@ -351,7 +386,7 @@ func (s *MultilineReverseSuffixSearcher) IsMatch(haystack []byte) bool {
 
 		// Fast path: simple prefix verification
 		if len(s.prefixBytes) > 0 {
-			if s.verifyPrefix(haystack, lineStart) {
+			if _, ok := s.fastMatchOnLine(haystack, lineStart, suffixPos); ok {
 				return true
 			}
 			// Prefix doesn't match - skip to next line
@@ -368,8 +403,11 @@ func (s *MultilineReverseSuffixSearcher) IsMatch(haystack []byte) bool {
 			if matched {
 				return true
 			}
-			// Move past this suffix candidate
-			pos = suffixPos + 1
+			nextLine := bytes.IndexByte(haystack[suffixPos:], '\n')
+			if nextLine == -1 {
+				return false
+			}
+			pos = suffixPos + nextLine + 1
 		}
 
 		if pos >= len(haystack) {

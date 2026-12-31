@@ -259,13 +259,17 @@ func (b *Builder) Build() Prefilter {
 //
 // Returns nil if no effective prefilter can be constructed.
 func selectPrefilter(prefixes, suffixes *literal.Seq) Prefilter {
-	// Prefer prefixes over suffixes (forward search is natural)
+	// Prefer prefixes over suffixes (forward search is natural).
+	// Partial-coverage sequences omit alternation branches and cannot be used
+	// as a sound prefilter (candidate skip-ahead would miss omitted branches).
+	// Do not fall back from a partial prefix set to suffixes: callers passing
+	// both expect prefix-aligned positions for forward verification.
 	seq := prefixes
 	if seq.IsEmpty() {
 		seq = suffixes
 	}
-	if seq.IsEmpty() {
-		return nil // No literals → no prefilter
+	if seq.IsEmpty() || seq.IsPartialCoverage() {
+		return nil // No usable literals → no prefilter
 	}
 
 	// Single literal optimizations
@@ -312,7 +316,7 @@ func selectPrefilter(prefixes, suffixes *literal.Seq) Prefilter {
 // Reference: Rust regex-automata strategy.rs gates ReverseSuffix and ReverseInner
 // on core.pre.as_ref().map_or(false, |p| p.is_fast())
 func WouldBeFast(prefixes *literal.Seq) bool {
-	if prefixes == nil || prefixes.IsEmpty() {
+	if prefixes == nil || prefixes.IsEmpty() || prefixes.IsPartialCoverage() {
 		return false
 	}
 
