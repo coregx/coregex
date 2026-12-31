@@ -221,28 +221,28 @@ func (d *DFA) SearchAt(cache *DFACache, haystack []byte, at int) int {
 // requires the match to begin exactly at position 'at' (no implicit (?s:.)*? prefix).
 // This is used by ReverseSuffix after finding match start via reverse DFA.
 func (d *DFA) SearchAtAnchored(cache *DFACache, haystack []byte, at int) int {
+	return d.searchAtAnchored(cache, haystack, at, false)
+}
+
+// IsMatchAtAnchored reports whether a match starts at the specified offset.
+// It stops at the first accepting state without scanning for a longer match.
+func (d *DFA) IsMatchAtAnchored(cache *DFACache, haystack []byte, at int) bool {
+	return d.searchAtAnchored(cache, haystack, at, true) >= 0
+}
+
+func (d *DFA) searchAtAnchored(cache *DFACache, haystack []byte, at int, earliest bool) int {
 	if at > len(haystack) {
 		return -1
 	}
-
 	if at == len(haystack) {
-		if d.matchesEmpty(cache) {
-			return at
-		}
-		return -1
-	}
-
-	if len(haystack) == 0 {
-		if d.matchesEmpty(cache) {
-			return 0
-		}
-		return -1
+		// Empty matches may depend on the preceding byte or a text anchor.
+		return d.nfaFallbackAnchored(cache, haystack, at)
 	}
 
 	// Get ANCHORED start state (requires match to start exactly at 'at')
 	currentState := d.getStartState(cache, haystack, at, true)
 	if currentState == nil {
-		return d.nfaFallback(cache, haystack, at)
+		return d.nfaFallbackAnchored(cache, haystack, at)
 	}
 
 	lastMatch := -1
@@ -275,22 +275,12 @@ func (d *DFA) SearchAtAnchored(cache *DFACache, haystack []byte, at int) int {
 		case InvalidState:
 			currentState = cache.getState(sid)
 			if currentState == nil {
-				return d.nfaFallback(cache, haystack, at)
+				return d.nfaFallbackAnchored(cache, haystack, at)
 			}
 			nextState, err := d.determinize(cache, currentState, b)
 			if err != nil {
-				if isCacheCleared(err) {
-					currentState = d.getStartState(cache, haystack, pos, true)
-					if currentState == nil {
-						return d.nfaFallback(cache, haystack, at)
-					}
-					sid = currentState.id
-					ft = cache.flatTrans
-					ftLen = len(ft)
-					pos--
-					continue
-				}
-				return d.nfaFallback(cache, haystack, at)
+				// Restarting at pos after a cache clear would move the anchor.
+				return d.nfaFallbackAnchored(cache, haystack, at)
 			}
 			if nextState == nil {
 				return lastMatch
@@ -315,6 +305,9 @@ func (d *DFA) SearchAtAnchored(cache *DFACache, haystack []byte, at int) int {
 		// consumed), because the delay already shifts by 1 byte.
 		// Rust: mat = Some(HalfMatch::new(pattern, at)) — at is the byte index.
 		if cache.IsMatchState(sid) {
+			if earliest {
+				return pos
+			}
 			lastMatch = pos
 		}
 	}
@@ -833,109 +826,6 @@ func (d *DFA) searchEarliestMatch(cache *DFACache, haystack []byte, startPos int
 	if d.needsEOIFallback(cache, sid) {
 		start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
 		return matched && start >= 0 && end >= start
-	}
-	eoi := cache.getState(sid)
-	return eoi != nil && d.checkEOIMatch(eoi)
-}
-
-// searchEarliestMatchAnchored performs ANCHORED DFA search with early termination.
-// Unlike searchEarliestMatch, this requires the match to START exactly at startPos.
-// This is critical for prefilter verification - we need to confirm the match
-// actually starts at the candidate position, not somewhere after it.
-//
-// Issue #105: Using unanchored search for prefilter verification caused
-// catastrophic slowdown because it would re-scan from candidate to end.
-func (d *DFA) searchEarliestMatchAnchored(cache *DFACache, haystack []byte, startPos int) bool {
-	if startPos > len(haystack) {
-		return false
-	}
-
-	// Get ANCHORED start state (requires match to start exactly at startPos)
-	currentState := d.getStartState(cache, haystack, startPos, true)
-	if currentState == nil {
-		// Fallback to NFA with anchored search
-		start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-		// For anchored: match must start exactly at startPos
-		return matched && start == startPos && end >= start
-	}
-
-	// With 1-byte match delay, start states are never match states.
-
-	sid := currentState.id
-	ft := cache.flatTrans
-	ftLen := len(ft)
-
-	for pos := startPos; pos < len(haystack); pos++ {
-		b := haystack[pos]
-
-		if d.hasWordBoundary {
-			st := cache.getState(sid)
-			if st != nil && st.checkWordBoundaryFast(b) {
-				return true
-			}
-		}
-
-		classIdx := int(d.byteToClass(b))
-		offset := sid.Offset() + classIdx
-
-		var nextID StateID
-		if offset < ftLen {
-			nextID = ft[offset]
-		} else {
-			nextID = InvalidState
-		}
-
-		switch nextID {
-		case InvalidState:
-			currentState = cache.getState(sid)
-			if currentState == nil {
-				start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-				return matched && start == startPos && end >= start
-			}
-			nextState, err := d.determinize(cache, currentState, b)
-			if err != nil {
-				if isCacheCleared(err) {
-					currentState = d.getStartState(cache, haystack, pos, true)
-					if currentState == nil {
-						start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-						return matched && start == startPos && end >= start
-					}
-					sid = currentState.id
-					ft = cache.flatTrans
-					ftLen = len(ft)
-					pos--
-					continue
-				}
-				start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-				return matched && start == startPos && end >= start
-			}
-			if nextState == nil {
-				return false
-			}
-			sid = nextState.id
-			ft = cache.flatTrans
-			ftLen = len(ft)
-
-		case DeadState:
-			return false
-
-		case QuitState:
-			start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-			return matched && start == startPos && end >= start
-
-		default:
-			sid = nextID
-		}
-
-		// 1-byte match delay: return true on any match state
-		if cache.IsMatchState(sid) {
-			return true
-		}
-	}
-
-	if d.needsEOIFallback(cache, sid) {
-		start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-		return matched && start == startPos && end >= start
 	}
 	eoi := cache.getState(sid)
 	return eoi != nil && d.checkEOIMatch(eoi)

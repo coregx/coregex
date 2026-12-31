@@ -8,6 +8,7 @@ package meta
 import (
 	"errors"
 	"regexp/syntax"
+	"slices"
 	"sync"
 	"unicode/utf8"
 
@@ -179,7 +180,7 @@ func isDotallStar(re *syntax.Regexp) bool {
 	return re.Op == syntax.OpStar && len(re.Sub) == 1 && re.Sub[0].Op == syntax.OpAnyChar
 }
 
-// endsWithDotallStar reports whether re ends with a dotall .*.
+// endsWithDotallStar reports whether re ends with a greedy dotall .*.
 func endsWithDotallStar(re *syntax.Regexp) bool {
 	if re == nil {
 		return false
@@ -194,7 +195,26 @@ func endsWithDotallStar(re *syntax.Regexp) bool {
 			return endsWithDotallStar(re.Sub[len(re.Sub)-1])
 		}
 	default:
-		return isDotallStar(re)
+		return isDotallStar(re) && re.Flags&syntax.NonGreedy == 0
+	}
+	return false
+}
+
+// canConsumeNewline checks the entire subtree, including alternatives before
+// a trailing .* that could move the match to a different line.
+func canConsumeNewline(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpLiteral:
+		return slices.Contains(re.Rune, '\n')
+	case syntax.OpCharClass:
+		return classContainsRune(re.Rune, '\n')
+	case syntax.OpAnyChar:
+		return true
+	}
+	for _, sub := range re.Sub {
+		if canConsumeNewline(sub) {
+			return true
+		}
 	}
 	return false
 }
@@ -208,8 +228,8 @@ func endsWithUniversalMatch(re *syntax.Regexp) bool {
 
 	switch re.Op {
 	case syntax.OpStar, syntax.OpPlus:
-		// Direct .* or .+
-		if len(re.Sub) == 1 {
+		// Only a greedy tail extends to the end of the line or input.
+		if len(re.Sub) == 1 && re.Flags&syntax.NonGreedy == 0 {
 			sub := re.Sub[0]
 			if sub.Op == syntax.OpAnyChar || sub.Op == syntax.OpAnyCharNotNL {
 				return true
@@ -247,8 +267,8 @@ var ErrNoInnerLiterals = errors.New("no inner literals available for ReverseInne
 //     a. Prefilter finds inner literal candidates in haystack
 //     b. For each candidate at position P:
 //     - Reverse DFA scans backward from P to find match START
-//     - Forward DFA scans forward from P+innerLen to find match END
-//     c. Return leftmost-longest match
+//     - Forward DFA verifies the suffix (including the literal) anchored at P
+//     c. Resolve competing candidates in leftmost-first order
 //
 // Performance:
 //   - Forward search: O(n*m) where n=haystack length, m=pattern length
@@ -269,10 +289,8 @@ type ReverseInnerSearcher struct {
 	prefilter        prefilter.Prefilter
 	pikevms          *pikeVMPool // NFA fallback; a search takes its own PikeVM from the pool
 	innerLen         int         // Length of the inner literal for calculating positions
-	universalPrefix  bool        // True if prefix is .* or .+ (matches everything from start)
 	prefixCanBeEmpty bool        // True if the prefix matches empty everywhere (e.g. .*, .*x?)
-	prefixGreedy     bool        // True if the leading prefix wildcard is greedy
-	universalSuffix  bool        // True if suffix ends with .* or .+ (matches everything to end)
+	checkLater       bool        // A greedy prefix may prefer a candidate with a different end
 	universalDotall  bool        // True if both universal dots are dotall .* (match spans whole input)
 	innerComplete    bool        // True if the inner literal prefilter covers every possible match
 	startAnchored    bool        // True if prefix only contains start anchors (^, ^+, etc.)
@@ -346,7 +364,6 @@ func NewReverseInnerSearcher(
 
 	// A dot/class/literal with LookInvalidUTF8 loses its guard in the reverse
 	// NFA; a universal .* / .+ prefix is unaffected, anything else is rejected.
-	universalPrefix := isUniversalMatch(innerInfo.PrefixAST)
 	prefixCanBeEmpty := prefixMatchesEmptyEverywhere(innerInfo.PrefixAST)
 	prefixGreedy := isPrefixGreedy(innerInfo.PrefixAST, innerInfo.Literals)
 	if hasUnsafeLookInvalidUTF8(innerInfo.PrefixAST) {
@@ -365,12 +382,13 @@ func NewReverseInnerSearcher(
 		return nil, err
 	}
 
-	// Build forward NFA from SUFFIX AST (includes inner + everything after)
+	// The suffix includes the inner literal. Anchor its NFA as well so
+	// fallback searches cannot skip a failed candidate and match a later one.
 	var suffixNFA *nfa.NFA
 	if innerInfo.SuffixAST != nil {
 		compiler := nfa.NewCompiler(nfa.CompilerConfig{
 			UTF8:     true,
-			Anchored: false,
+			Anchored: true,
 		})
 		suffixNFA, err = compiler.CompileRegexp(innerInfo.SuffixAST)
 		if err != nil {
@@ -387,12 +405,12 @@ func NewReverseInnerSearcher(
 		return nil, err
 	}
 
-	// Detect universal prefix/suffix for Find optimization
-	// For patterns like `.*connection.*`:
-	//   - universalPrefix: .* prefix means match always starts at 0
-	//   - universalSuffix: .* suffix means match always ends at len(haystack)
-	universalSuffix := endsWithUniversalMatch(innerInfo.SuffixAST)
-	universalDotall := isDotallStar(innerInfo.PrefixAST) && endsWithDotallStar(innerInfo.SuffixAST)
+	// A greedy wildcard tail fixes the end at the end of the input (dotall)
+	// or the end of the line if neither half can consume a newline.
+	prefix, suffix := innerInfo.PrefixAST, innerInfo.SuffixAST
+	dotallTail := endsWithDotallStar(suffix)
+	lineBounded := isUniversalMatch(prefix) && endsWithUniversalMatch(suffix) &&
+		!canConsumeNewline(prefix) && !canConsumeNewline(suffix)
 	// Check if prefix is only start anchors (^, ^+, etc.) - trivially matches at position 0
 	startAnchored := isStartAnchorOnly(innerInfo.PrefixAST)
 
@@ -404,11 +422,9 @@ func NewReverseInnerSearcher(
 		prefilter:        pre,
 		pikevms:          newPikeVMPool(fullNFA), // NFA fallback uses the full pattern
 		innerLen:         innerLen,
-		universalPrefix:  universalPrefix,
 		prefixCanBeEmpty: prefixCanBeEmpty,
-		prefixGreedy:     prefixGreedy,
-		universalSuffix:  universalSuffix,
-		universalDotall:  universalDotall,
+		checkLater:       prefixGreedy && !dotallTail && !lineBounded,
+		universalDotall:  isDotallStar(prefix) && dotallTail,
 		innerComplete:    !innerInfo.Literals.IsPartialCoverage(),
 		startAnchored:    startAnchored,
 	}
@@ -421,40 +437,6 @@ func NewReverseInnerSearcher(
 	return s, nil
 }
 
-// Find searches using inner literal prefilter + bidirectional DFA and returns the match.
-//
-// Algorithm (leftmost-longest/greedy semantics):
-//  1. Use prefilter to find ALL inner literal candidates
-//  2. For each candidate at position P:
-//     a. Reverse DFA scans backward from P to find match START
-//     b. Forward DFA scans forward from P+innerLen to find match END
-//  3. Track leftmost-longest match:
-//     - Leftmost: earliest start position
-//     - Longest: if same start, choose longest end
-//  4. Return the best match found
-//
-// Performance:
-//   - ZERO PikeVM calls - uses DFA exclusively
-//   - Bidirectional DFA scan finds both match start and end efficiently
-//   - Prefilter reduces search space dramatically
-//
-// Example (bidirectional matching):
-//
-//	Pattern: `ERROR.*connection.*timeout`
-//	Haystack: "ERROR: connection lost due to connection timeout"
-//	Inner literal: "connection"
-//
-//	1. Prefilter finds "connection" at position 7, then at position 32
-//	2. Candidate 1 (pos=7):
-//	   a. Reverse DFA from pos=7 backward → finds start=0 (ERROR)
-//	   b. Forward DFA from pos=17 forward → finds end=24 (lost, no timeout)
-//	   c. No valid match (pattern requires "timeout" after)
-//	3. Candidate 2 (pos=32):
-//	   a. Reverse DFA from pos=32 backward → finds start=0 (ERROR)
-//	   b. Forward DFA from pos=42 forward → finds end=49 (timeout)
-//	   c. Valid match [0:49]
-//	4. Return [0:49] = "ERROR: connection lost due to connection timeout"
-//
 // prefixEmptyMatches reports whether the prefix can match the empty string at
 // candidate position pos when the search starts at at.
 func (s *ReverseInnerSearcher) prefixEmptyMatches(pos, at int) bool {
@@ -487,127 +469,22 @@ func (s *ReverseInnerSearcher) evaluateCandidate(
 			return 0, 0, candidateReverseFailed
 		}
 	}
-	matchEndRel := s.forwardDFA.Find(fwdCache, haystack[pos:])
-	if matchEndRel < 0 {
+	// Both halves must meet at pos. Preserve the original input for
+	// assertions and use the absolute end returned by the anchored search.
+	matchEnd = s.forwardDFA.SearchAtAnchored(fwdCache, haystack, pos)
+	if matchEnd < 0 {
 		return 0, 0, candidateSuffixFailed
 	}
-	return matchStart, pos + matchEndRel, candidateOK
+	return matchStart, matchEnd, candidateOK
 }
 
-func (s *ReverseInnerSearcher) pikeVMFind(haystack []byte) *Match {
-	start, end, found := s.pikevms.searchAt(haystack, 0)
+// Find returns the first match using the same candidate checks as FindAll.
+func (s *ReverseInnerSearcher) Find(haystack []byte) *Match {
+	start, end, found := s.FindIndicesAt(haystack, 0)
 	if !found {
 		return nil
 	}
 	return NewMatch(start, end, haystack)
-}
-
-func (s *ReverseInnerSearcher) Find(haystack []byte) *Match {
-	if len(haystack) == 0 {
-		return nil
-	}
-
-	// UNIVERSAL MATCH OPTIMIZATION:
-	// For patterns like `.*connection.*` where both prefix and suffix are universal (.*):
-	//   - Match start is ALWAYS 0 (because .* matches any prefix from start)
-	//   - Match end is ALWAYS len(haystack) (because .* matches any suffix to end)
-	// We can skip expensive DFA scans and just verify with fast IsMatch.
-	// This reduces Find from O(n) DFA scan to O(1) for common patterns!
-	// Only valid for (?s) dots: a non-dotall .* stops at newlines.
-	if s.universalPrefix && s.universalSuffix && s.universalDotall {
-		if s.IsMatch(haystack) {
-			return NewMatch(0, len(haystack), haystack)
-		}
-		return nil
-	}
-
-	// EARLY RETURN OPTIMIZATION (from rust-regex):
-	// The prefilter finds candidates in left-to-right order.
-	// The first confirmed match is guaranteed to be the leftmost match.
-	// The forward DFA handles the "longest" part of leftmost-longest semantics.
-	// Therefore, we can return immediately on first confirmed match!
-
-	searchStart := 0
-	minPreStart := 0   // Track minimum position for forward scan quadratic detection
-	minMatchStart := 0 // Anti-quadratic guard for reverse scan
-
-	// Acquire caches once for the entire candidate loop
-	revCache := s.revCachePool.Get().(*lazy.DFACache)
-	fwdCache := s.fwdCachePool.Get().(*lazy.DFACache)
-	defer s.revCachePool.Put(revCache)
-	defer s.fwdCachePool.Put(fwdCache)
-
-	bestStart, bestEnd := -1, -1
-	sawCandidate := false
-	for {
-		// Find next inner literal candidate
-		pos := s.prefilter.Find(haystack, searchStart)
-		if pos == -1 {
-			// With a complete inner literal set, no candidate means no match.
-			// A partial set must still use the full-pattern fallback below.
-			if !sawCandidate && s.innerComplete {
-				return nil
-			}
-			break
-		}
-		sawCandidate = true
-
-		// A second greedy-prefix candidate may share the same start; scanning
-		// each candidate's prefix again would be quadratic. Delegate the rest
-		// to the linear PikeVM fallback.
-		if bestStart >= 0 {
-			return s.pikeVMFind(haystack)
-		}
-
-		// QUADRATIC BEHAVIOR DETECTION (from rust-regex):
-		// If the new candidate starts before the end of last forward scan,
-		// we have overlapping candidates which causes O(n^2) behavior.
-		// Fall back to PikeVM which is O(n) in this case.
-		if pos < minPreStart {
-			// Quadratic behavior detected - use PikeVM fallback
-			return s.pikeVMFind(haystack)
-		}
-
-		matchStart, matchEnd, status := s.evaluateCandidate(revCache, fwdCache, haystack, 0, pos, minMatchStart)
-		if status == candidateQuadratic {
-			// Reverse scan hit the anti-quadratic guard - fall back to PikeVM
-			return s.pikeVMFind(haystack)
-		}
-		if status != candidateOK {
-			if status == candidateSuffixFailed {
-				minPreStart = pos + s.innerLen
-			}
-			searchStart = pos + 1
-			if searchStart >= len(haystack) {
-				break
-			}
-			continue
-		}
-		if bestStart >= 0 && matchStart > bestStart {
-			break
-		}
-		// For non-greedy prefixes, or a universal suffix spanning to the same
-		// end, the first confirmed candidate already has the optimal bounds.
-		if !s.prefixGreedy || s.universalSuffix {
-			return NewMatch(matchStart, matchEnd, haystack)
-		}
-		if bestStart < 0 || matchStart <= bestStart {
-			bestStart, bestEnd = matchStart, matchEnd
-		}
-		if bestEnd == len(haystack) {
-			break
-		}
-		searchStart = pos + 1
-		if searchStart >= len(haystack) {
-			break
-		}
-	}
-	if bestStart >= 0 {
-		return NewMatch(bestStart, bestEnd, haystack)
-	}
-
-	// Fallback: use PikeVM if no DFA match found
-	return s.pikeVMFind(haystack)
 }
 
 // IsMatch checks if the pattern matches using inner prefilter + bidirectional DFA.
@@ -636,59 +513,35 @@ func (s *ReverseInnerSearcher) IsMatch(haystack []byte) bool {
 	defer s.revCachePool.Put(revCache)
 	defer s.fwdCachePool.Put(fwdCache)
 
-	// Use prefilter to find inner literal candidates
-	searchStart := 0
-	minStart := 0 // Anti-quadratic guard for reverse scans
-	for {
-		// Find next inner literal candidate
+	return s.isMatchAt(haystack, 0, fwdCache, revCache)
+}
+
+func (s *ReverseInnerSearcher) isMatchAt(haystack []byte, at int, fwdCache, revCache *lazy.DFACache) bool {
+	minStart := at
+	for searchStart := at; searchStart < len(haystack); {
 		pos := s.prefilter.Find(haystack, searchStart)
-		if pos == -1 {
-			// No more candidates
+		if pos < 0 {
 			return false
 		}
 
-		// BIDIRECTIONAL VERIFICATION:
-		//
-		// Step 1: Check if prefix matches (reverse DFA with anti-quadratic guard)
-		// Special cases for pos=0:
-		//   - prefixCanBeEmpty (.*, .*x?, empty): trivially matches empty prefix
-		//   - startAnchored (^, ^+): trivially matches at position 0
-		// .+ is universal but requires at least one rune before the inner literal.
-		prefixMatches := false
-		if pos == 0 && (s.prefixCanBeEmpty || s.startAnchored) {
-			// Universal star prefix (.*) or start anchor (^) matches at position 0
-			prefixMatches = true
-		} else if pos > 0 {
-			// Use SearchReverseLimited for anti-quadratic protection
-			revResult := s.reverseDFA.SearchReverseLimited(revCache, haystack, 0, pos, minStart)
-			if revResult == lazy.SearchReverseLimitedQuadratic {
-				// Quadratic behavior detected - fall back to PikeVM
-				_, _, matched := s.pikevms.searchAt(haystack, 0)
+		// Skip the first reverse scan for a nullable prefix. On retries
+		// keep the overlap guard so failed suffix scans stay bounded.
+		prefixMatches := searchStart == at && (s.prefixCanBeEmpty || (pos == 0 && s.startAnchored))
+		if !prefixMatches && pos > at {
+			start := s.reverseDFA.SearchReverseLimited(revCache, haystack, at, pos, minStart)
+			if start == lazy.SearchReverseLimitedQuadratic {
+				_, _, matched := s.pikevms.searchAt(haystack, at)
 				return matched
 			}
-			prefixMatches = revResult >= 0
+			prefixMatches = start >= at
 		}
-
-		if prefixMatches {
-			// Step 2: Check if suffix matches (forward DFA from inner position)
-			suffixHaystack := haystack[pos:]
-			if s.forwardDFA.IsMatch(fwdCache, suffixHaystack) {
-				// Both prefix and suffix match - pattern matches!
-				return true
-			}
+		if prefixMatches && s.forwardDFA.IsMatchAtAnchored(fwdCache, haystack, pos) {
+			return true
 		}
-
-		// Update anti-quadratic guard: don't re-scan before this position
-		if pos+s.innerLen > minStart {
-			minStart = pos + s.innerLen
-		}
-
-		// Try next candidate
+		minStart = pos + s.innerLen
 		searchStart = pos + 1
-		if searchStart >= len(haystack) {
-			return false
-		}
 	}
+	return false
 }
 
 // FindIndicesAt returns match indices starting from position 'at' - zero allocation version.
@@ -718,76 +571,42 @@ func (s *ReverseInnerSearcher) findIndicesAtImpl(haystack []byte, at int, fwdCac
 		return -1, -1, false
 	}
 
-	// UNIVERSAL MATCH OPTIMIZATION:
-	// For patterns like `.*connection.*` where both prefix and suffix are universal (.*)
-	// Only valid for (?s) dots: a non-dotall .* stops at newlines.
-	if s.universalPrefix && s.universalSuffix && s.universalDotall {
-		// Just check if there's an inner literal anywhere from 'at'
-		pos := s.prefilter.Find(haystack, at)
-		if pos >= 0 {
-			// For universal prefix/suffix, match spans from 'at' to end
+	// Dotall stars fix the bounds only after verifying the entire suffix.
+	// A prefilter hit can represent just a common prefix of the alternatives.
+	if s.universalDotall {
+		if s.isMatchAt(haystack, at, fwdCache, revCache) {
 			return at, len(haystack), true
 		}
 		return -1, -1, false
 	}
 
-	// Search for inner literal starting from 'at'
-	searchStart := at
-	minMatchStart := at // Anti-quadratic guard for reverse scans
-	bestStart, bestEnd := -1, -1
-	sawCandidate := false
-	for {
-		// Find next inner literal candidate
+	minMatchStart := at
+	for searchStart := at; searchStart < len(haystack); {
 		pos := s.prefilter.Find(haystack, searchStart)
-		if pos == -1 {
-			if !sawCandidate && s.innerComplete {
+		if pos < 0 {
+			if searchStart == at && s.innerComplete {
 				return -1, -1, false
 			}
 			break
 		}
-		sawCandidate = true
 
-		// A second greedy-prefix candidate may share the same start; scanning
-		// each candidate's prefix again would be quadratic. Delegate the rest
-		// to the linear PikeVM fallback.
-		if bestStart >= 0 {
-			return s.pikevms.searchAt(haystack, at)
-		}
-
-		matchStart, matchEnd, status := s.evaluateCandidate(revCache, fwdCache, haystack, at, pos, minMatchStart)
-		if status == candidateQuadratic {
-			// Quadratic behavior detected - fall back to PikeVM
-			return s.pikevms.searchAt(haystack, at)
-		}
-		if status != candidateOK {
-			// Prefix or suffix doesn't match - try next candidate
-			searchStart = pos + 1
-			if searchStart >= len(haystack) {
-				break
+		start, end, status := s.evaluateCandidate(revCache, fwdCache, haystack, at, pos, minMatchStart)
+		switch status {
+		case candidateOK:
+			// A greedy prefix can consume another candidate at the same
+			// start. Resolve competing matches in one linear forward scan.
+			if s.checkLater && s.prefilter.Find(haystack, pos+1) >= 0 {
+				return s.pikevms.searchAt(haystack, at)
 			}
-			continue
+			return start, end, true
+		case candidateQuadratic:
+			return s.pikevms.searchAt(haystack, at)
 		}
-		if bestStart >= 0 && matchStart > bestStart {
-			break
-		}
-		if !s.prefixGreedy || s.universalSuffix {
-			return matchStart, matchEnd, true
-		}
-		if bestStart < 0 || matchStart <= bestStart {
-			bestStart, bestEnd = matchStart, matchEnd
-		}
-		if bestEnd == len(haystack) {
-			break
-		}
+		// A reverse scan reaching the previous candidate may be clipped.
+		// SearchReverseLimited signals this so we can fall back to PikeVM.
+		minMatchStart = pos + s.innerLen
 		searchStart = pos + 1
-		if searchStart >= len(haystack) {
-			break
-		}
-	}
-	if bestStart >= 0 {
-		return bestStart, bestEnd, true
 	}
 
-	// Fallback to PikeVM
 	return s.pikevms.searchAt(haystack, at)
 }

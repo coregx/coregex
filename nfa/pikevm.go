@@ -1009,32 +1009,8 @@ func (p *PikeVM) SearchWithCapturesAt(haystack []byte, at int) *MatchWithCapture
 		return nil
 	}
 
-	if at == len(haystack) {
-		// At end of input - check if empty string matches at this position.
-		// Must use matchesEmptyAt with full haystack context for correct
-		// look assertion evaluation (e.g., \B needs previous byte context).
-		if p.matchesEmptyAt(haystack, at) {
-			return &MatchWithCaptures{
-				Start:    at,
-				End:      at,
-				Captures: p.buildCapturesResult(nil, at, at),
-			}
-		}
-		return nil
-	}
-
-	if len(haystack) == 0 {
-		// Check if empty string matches (haystack is empty, pos=0)
-		if p.matchesEmptyAt(haystack, 0) {
-			return &MatchWithCaptures{
-				Start:    0,
-				End:      0,
-				Captures: p.buildCapturesResult(nil, 0, 0),
-			}
-		}
-		return nil
-	}
-
+	// Run the capture-aware epsilon closure even at end of input. Empty
+	// groups must record [at, at] while unmatched groups stay unset.
 	if p.nfa.IsAnchored() {
 		return p.searchAtWithCaptures(haystack, at)
 	}
@@ -1428,12 +1404,13 @@ func (p *PikeVM) addThread(t thread, haystack []byte, pos int) {
 		// For alternation: left=first alt, right=second alt → first alt explored first
 		left, right := state.Split()
 
+		// Share before descending: the left branch can write captures
+		// immediately, and the right branch needs the original values.
 		if left != InvalidState {
-			p.addThread(thread{state: left, startPos: t.startPos, captures: t.captures}, haystack, pos)
+			p.addThread(thread{state: left, startPos: t.startPos, captures: t.captures.clone()}, haystack, pos)
 		}
 		if right != InvalidState {
-			// Clone captures for right branch to ensure COW works properly.
-			p.addThread(thread{state: right, startPos: t.startPos, captures: t.captures.clone()}, haystack, pos)
+			p.addThread(thread{state: right, startPos: t.startPos, captures: t.captures}, haystack, pos)
 		}
 
 	case StateCapture:
@@ -1531,11 +1508,12 @@ func (p *PikeVM) addThreadToNext(t thread, haystack []byte, pos int) {
 	case StateSplit:
 		left, right := state.Split()
 
+		// As in addThread, share the slots before either branch can write.
 		if left != InvalidState {
-			p.addThreadToNext(thread{state: left, startPos: t.startPos, captures: t.captures}, haystack, pos)
+			p.addThreadToNext(thread{state: left, startPos: t.startPos, captures: t.captures.clone()}, haystack, pos)
 		}
 		if right != InvalidState {
-			p.addThreadToNext(thread{state: right, startPos: t.startPos, captures: t.captures.clone()}, haystack, pos)
+			p.addThreadToNext(thread{state: right, startPos: t.startPos, captures: t.captures}, haystack, pos)
 		}
 		return
 
@@ -2266,10 +2244,6 @@ func (p *PikeVM) SearchWithSlotTableCapturesAt(haystack []byte, at int) *MatchWi
 	totalSlots := p.nfa.CaptureCount() * 2
 	p.internalState.SlotTable.SetActiveSlots(totalSlots)
 	p.internalState.NextSlotTable.SetActiveSlots(totalSlots)
-
-	numGroups := p.nfa.CaptureCount()
-
-	_ = numGroups
 
 	// No short-circuit for at==len(haystack) or empty haystack:
 	// full search handles EOI via epsilon closure and produces proper

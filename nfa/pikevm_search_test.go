@@ -2,6 +2,7 @@ package nfa
 
 import (
 	"regexp"
+	"slices"
 	"testing"
 )
 
@@ -515,6 +516,73 @@ func TestPikeVM_Search_WithCaptures_VsStdlib(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestPikeVMCapturePositions(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, input string
+		at             int
+	}{
+		{`()`, "", 0},
+		{`(a*)`, "", 0},
+		{`((b*))`, "", 0},
+		{`^((b*))$`, "", 0},
+		{`(()a)?`, "", 0},
+		{`()`, "x", 1},
+		{`(a*)`, "x", 1},
+		{`((b*))`, "é", 2},
+		{`(a)?()`, "x", 1},
+		{`(\b)$`, "x", 1},
+		{`(\B)$`, "x", 1},
+		{`(\B)$`, "!", 1},
+		{`(?s)(\x{FFFD}*?)`, "\xff", 0},
+		{`(?i)(\x{FFFD}?[a-c]{1,}){1,}?`, "a\xffb", 0},
+		{`(?i)(\x{FFFD}+?)`, "x\xff\uFFFD", 1},
+		{`(\x{FFFD})+`, "\xff\xfe", 0},
+		{`(\x{FFFD}*?)(\x{FFFD}*)`, "\xff\xfe", 0},
+	} {
+		vm := NewPikeVM(mustCompile(t, tc.pattern))
+		std := regexp.MustCompile(tc.pattern)
+		b := []byte(tc.input)
+		for _, longest := range []bool{false, true} {
+			if longest {
+				std.Longest()
+			}
+			vm.SetLongest(longest)
+			// Each nonzero offset is a match boundary in the full input.
+			// Retain the preceding byte when evaluating word assertions.
+			var want []int
+			for _, loc := range std.FindAllSubmatchIndex(b, -1) {
+				if loc[0] >= tc.at {
+					want = loc
+					break
+				}
+			}
+			check := func(method string, m *MatchWithCaptures) {
+				t.Helper()
+				var got []int
+				if m != nil {
+					for _, group := range m.Captures {
+						if group == nil {
+							group = []int{-1, -1}
+						}
+						got = append(got, group...)
+					}
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("%s(%q, %q, at=%d, longest=%v) = %v, want %v", method, tc.pattern, tc.input, tc.at, longest, got, want)
+				}
+			}
+			if tc.at == 0 {
+				check("SearchWithCaptures", vm.SearchWithCaptures(b))
+			}
+			check("SearchWithCapturesAt", vm.SearchWithCapturesAt(b, tc.at))
+			check("SearchWithSlotTableCapturesAt", vm.SearchWithSlotTableCapturesAt(b, tc.at))
+			if want != nil {
+				check("SearchWithCapturesInSpan", vm.SearchWithCapturesInSpan(b, want[0], want[1]))
+			}
 		}
 	}
 }
