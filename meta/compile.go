@@ -70,24 +70,25 @@ func CompileWithConfig(pattern string, config Config) (*Engine, error) {
 	return CompileRegexp(re, config)
 }
 
-// buildOnePassDFA tries to build a OnePass DFA for anchored patterns with captures.
-// This is an optional optimization for FindSubmatch (10-20x faster).
-// Note: The cache is now created per-search in pooled SearchState for thread-safety.
+// buildOnePassDFA builds an anchored, leftmost-first capture search.
+// Even an unanchored pattern can use it to try position zero.
 func buildOnePassDFA(re *syntax.Regexp, nfaEngine *nfa.NFA, config Config) *onepass.DFA {
-	if !config.EnableDFA || nfaEngine.CaptureCount() <= 1 {
+	if !config.EnableDFA || config.POSIX || nfaEngine.CaptureCount() <= 1 {
 		return nil
 	}
 
-	// Compile anchored NFA for OnePass (requires Anchored: true)
-	anchoredCompiler := nfa.NewCompiler(nfa.CompilerConfig{
-		UTF8:              true,
-		Anchored:          true,
-		DotNewline:        false,
-		MaxRecursionDepth: config.MaxRecursionDepth,
-	})
-	anchoredNFA, err := anchoredCompiler.CompileRegexp(re)
-	if err != nil {
-		return nil
+	anchoredNFA := nfaEngine
+	if !nfaEngine.IsAlwaysAnchored() {
+		compiler := nfa.NewCompiler(nfa.CompilerConfig{
+			UTF8:              true,
+			Anchored:          true,
+			MaxRecursionDepth: config.MaxRecursionDepth,
+		})
+		var err error
+		anchoredNFA, err = compiler.CompileRegexp(re)
+		if err != nil {
+			return nil
+		}
 	}
 
 	// Try to build one-pass DFA

@@ -59,7 +59,7 @@ func (e *Engine) FindSubmatch(haystack []byte) *MatchWithCaptures {
 // This reduces PikeVM work from O(remaining_haystack) to O(match_len) per match.
 // For 50K matches on 10MB input: ~400x less PikeVM work.
 func (e *Engine) FindSubmatchAt(haystack []byte, at int) *MatchWithCaptures {
-	if at > len(haystack) {
+	if at < 0 || at > len(haystack) {
 		return nil
 	}
 
@@ -73,16 +73,19 @@ func (e *Engine) FindSubmatchAt(haystack []byte, at int) *MatchWithCaptures {
 // findSubmatchAtWithState is the state-reusing internal version of FindSubmatchAt.
 // Used by FindAllSubmatch to avoid per-match sync.Pool get/put overhead.
 func (e *Engine) findSubmatchAtWithState(haystack []byte, at int, state *SearchState) *MatchWithCaptures {
-	// For position 0, try OnePass DFA if available (10-20x faster for anchored patterns).
-	// OnePass handles captures natively — no need for two-phase search.
-	if at == 0 && e.onepass != nil && state.onepassCache != nil {
+	// A match at zero is leftmost even for an unanchored pattern. A miss
+	// rules out later starts only for a genuinely start-anchored pattern.
+	// OnePass priority is leftmost-first, so Longest must bypass it.
+	if at == 0 && !e.longest && e.onepass != nil && state.onepassCache != nil {
 		atomic.AddUint64(&e.stats.OnePassSearches, 1)
 		slots := e.onepass.Search(haystack, state.onepassCache)
 		if slots != nil {
 			captures := slotsToCaptures(slots)
 			return NewMatchWithCaptures(haystack, captures)
 		}
-		// OnePass failed — fall through to two-phase search
+		if e.isStartAnchored {
+			return nil
+		}
 	}
 
 	// Strategies that must bypass two-phase search and go directly to PikeVM:

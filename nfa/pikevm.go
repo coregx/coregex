@@ -1665,6 +1665,12 @@ func checkLookAssertion(look Look, haystack []byte, pos int) bool {
 		return wordBefore != wordAfter
 	case LookNoWordBoundary:
 		// \B - matches where there is NO word boundary
+		// A byte-wise unanchored search can start inside a multibyte rune.
+		// Both adjacent bytes look non-word there, but Go never tests \B
+		// between them. An isolated continuation byte is still a RuneError.
+		if pos < len(haystack) && !utf8.RuneStart(haystack[pos]) && isInsideValidSequence(haystack, pos) {
+			return false
+		}
 		// No boundary when is_word(prev) == is_word(curr)
 		wordBefore := pos > 0 && isWordByte(haystack[pos-1])
 		wordAfter := pos < len(haystack) && isWordByte(haystack[pos])

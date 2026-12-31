@@ -147,6 +147,16 @@ func (b *Builder) AddCapture(captureIndex uint32, isStart bool, next StateID) St
 // look is the assertion type (start/end of text/line).
 // next is the state to transition to if the assertion succeeds.
 func (b *Builder) AddLook(look Look, next StateID) StateID {
+	if look == LookInvalidUTF8 {
+		// A cached DFA transition also advances the UTF-8 validator.
+		// Keep the byte classes distinct wherever ValidatorTransition
+		// changes, even when the pattern only contains a literal U+FFFD.
+		for _, end := range [...]byte{
+			0x7F, 0x8F, 0x9F, 0xBF, 0xC1, 0xDF, 0xE0, 0xEC, 0xED, 0xEF, 0xF0, 0xF3, 0xF4,
+		} {
+			b.byteClassSet.setBit(end)
+		}
+	}
 	id := StateID(conv.IntToUint32(len(b.states)))
 	b.states = append(b.states, State{
 		id:   id,

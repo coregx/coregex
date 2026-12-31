@@ -492,12 +492,8 @@ func TestNumCaptures(t *testing.T) {
 	}
 }
 
-// TestIsMatchVsSearchConsistencyExactInputs tests that IsMatch and Search agree
-// when the input is an exact match for the pattern (no trailing bytes).
-// Note: IsMatch uses early termination on match states, while Search uses
-// IsMatchWins() transitions. They may differ when input has trailing bytes
-// beyond the match (IsMatch returns true, Search reads past and hits dead).
-func TestIsMatchVsSearchConsistencyExactInputs(t *testing.T) {
+// IsMatch and Search must agree even when there are bytes after a match.
+func TestIsMatchVsSearchConsistency(t *testing.T) {
 	tests := []struct {
 		pattern   string
 		input     string
@@ -507,6 +503,8 @@ func TestIsMatchVsSearchConsistencyExactInputs(t *testing.T) {
 		{`a`, "b", false},
 		{`abc`, "abc", true},
 		{`abc`, "abd", false},
+		{`abc`, "abcd", true},
+		{`abc$`, "abcd", false},
 		{`[0-9]+`, "12345", true},
 		{`[0-9]+`, "abc", false},
 		{`([a-z]+)`, "hello", true},
@@ -529,9 +527,8 @@ func TestIsMatchVsSearchConsistencyExactInputs(t *testing.T) {
 			search := dfa.Search([]byte(tt.input), cache)
 			searchFound := search != nil
 
-			// For exact inputs (no trailing bytes), both should agree
 			if isMatch != searchFound {
-				t.Errorf("IsMatch=%v but Search found=%v for exact input %q",
+				t.Errorf("IsMatch=%v but Search found=%v for input %q",
 					isMatch, searchFound, tt.input)
 			}
 

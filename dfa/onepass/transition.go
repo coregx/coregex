@@ -1,5 +1,7 @@
 package onepass
 
+import "math/bits"
+
 // Transition encodes DFA state transition + slot updates in 64 bits.
 //
 // Bit layout (from high to low):
@@ -26,9 +28,10 @@ const (
 
 	slotMask = 0xFFFFFFFF // bits 0-31
 
-	// lookInvalidUTF8Bit flags a transition as conditional on LookInvalidUTF8.
-	// The search loop checks isInvalidUTF8Position before taking such transitions.
-	lookInvalidUTF8Bit = uint16(1 << 0)
+	// Bit zero selects the state's alternative for invalid UTF-8.
+	// The remaining look bits encode the path's syntax.EmptyOp assertions.
+	lookInvalidUTF8Bit = uint16(1)
+	emptyOpShift       = 1
 
 	// DeadState represents a dead/fail state (no valid transition)
 	DeadState StateID = 0
@@ -81,19 +84,18 @@ func (t Transition) LookAround() uint16 {
 // UpdateSlots applies the slot updates to the given slots array.
 // For each bit set in the slot mask, slots[i] is set to pos.
 func (t Transition) UpdateSlots(slots []int, pos int) {
-	mask := t.SlotMask()
-	if mask == 0 {
-		return
-	}
+	applyMatchSlots(slots, t.SlotMask(), pos)
+}
 
-	// Iterate through bits to update slots
-	for i := 0; i < 32 && mask != 0; i++ {
-		if mask&1 != 0 {
-			if i < len(slots) {
-				slots[i] = pos
-			}
+// applyMatchSlots visits just the slots written by this path.
+func applyMatchSlots(slots []int, mask uint32, pos int) {
+	for mask != 0 {
+		i := bits.TrailingZeros32(mask)
+		if i >= len(slots) {
+			return
 		}
-		mask >>= 1
+		slots[i] = pos
+		mask &= mask - 1
 	}
 }
 
@@ -109,8 +111,8 @@ func (t Transition) WithLookAround(look uint16) Transition {
 	return (t &^ Transition(lookAroundMask)) | (Transition(look) << lookAroundShift)
 }
 
-// NeedsInvalidUTF8Check returns true if this transition is conditional on
-// LookInvalidUTF8 and must be verified at runtime via isInvalidUTF8Position.
+// NeedsInvalidUTF8Check reports whether an invalid byte at this position
+// selects the state's width-one RuneError transition.
 func (t Transition) NeedsInvalidUTF8Check() bool {
 	return t.LookAround()&lookInvalidUTF8Bit != 0
 }
