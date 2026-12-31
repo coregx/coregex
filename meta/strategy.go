@@ -3,6 +3,7 @@ package meta
 import (
 	"errors"
 	"regexp/syntax"
+	"slices"
 	"unicode"
 
 	"github.com/coregx/coregex/literal"
@@ -884,8 +885,53 @@ func hasDotStarPrefix(re *syntax.Regexp) bool {
 	for first.Op == syntax.OpCapture && len(first.Sub) > 0 {
 		first = first.Sub[0]
 	}
-	return first.Op == syntax.OpStar && len(first.Sub) > 0 &&
-		first.Sub[0].Op == syntax.OpAnyCharNotNL
+	return isGreedyLineStar(first)
+}
+
+func isGreedyLineStar(re *syntax.Regexp) bool {
+	return re.Op == syntax.OpStar && re.Flags&syntax.NonGreedy == 0 &&
+		len(re.Sub) == 1 && re.Sub[0].Op == syntax.OpAnyCharNotNL
+}
+
+// exactLineLiteral returns an empty string when byte comparison is unsafe.
+func exactLineLiteral(re *syntax.Regexp) string {
+	re = unwrapCaptures(re)
+	if re.Op != syntax.OpLiteral || re.Flags&syntax.FoldCase != 0 ||
+		slices.Contains(re.Rune, '\n') || slices.Contains(re.Rune, unicode.ReplacementChar) {
+		return ""
+	}
+	return string(re.Rune)
+}
+
+// The line shortcut requires the entire tail, not a common or truncated suffix.
+func isPureDotStarSuffix(re *syntax.Regexp, suffixes *literal.Seq) bool {
+	if !hasDotStarPrefix(re) || suffixes.IsEmpty() {
+		return false
+	}
+	tail := unwrapCaptures(re).Sub[1:]
+	if suffixes.Len() == 1 {
+		return len(tail) == 1 && exactLineLiteral(tail[0]) == string(suffixes.Get(0).Bytes)
+	}
+
+	// A literal may precede the alternatives, as in .*\.(txt|log).
+	prefix := ""
+	if len(tail) == 2 {
+		prefix = exactLineLiteral(tail[0])
+		if prefix == "" {
+			return false
+		}
+	}
+	alt := unwrapCaptures(tail[len(tail)-1])
+	if len(tail) > 2 || alt.Op != syntax.OpAlternate || len(alt.Sub) != suffixes.Len() {
+		return false
+	}
+	for i, sub := range alt.Sub {
+		lit := exactLineLiteral(sub)
+		if lit == "" || prefix+lit != string(suffixes.Get(i).Bytes) {
+			return false
+		}
+	}
+	return true
 }
 
 // isWildcardSubexpression checks if a subexpression acts as a "wildcard" that can
@@ -949,8 +995,8 @@ func isSafeForReverseSuffix(re *syntax.Regexp) bool {
 		// 2. Find() rightmost semantics — fixed: non-matchStartZero uses
 		//    bytes.Index (leftmost) instead of LastIndex (rightmost)
 		// Check for internal anchors (^ or $ not at expected positions)
-		for i := 1; i < len(re.Sub)-1; i++ {
-			if containsAnchor(re.Sub[i]) {
+		for _, sub := range re.Sub {
+			if containsAnchor(sub) {
 				return false // Internal anchor - not safe
 			}
 		}
@@ -970,7 +1016,8 @@ func isSafeForReverseSuffix(re *syntax.Regexp) bool {
 // containsAnchor checks if AST contains any anchor (^, $, \A, \z)
 func containsAnchor(re *syntax.Regexp) bool {
 	switch re.Op {
-	case syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText:
+	case syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText,
+		syntax.OpWordBoundary, syntax.OpNoWordBoundary:
 		return true
 	case syntax.OpConcat, syntax.OpAlternate:
 		for _, sub := range re.Sub {
@@ -1107,7 +1154,7 @@ func containsWildcard(re *syntax.Regexp) bool {
 //   - Patterns with internal line anchors
 //   - Patterns where reverse search semantics differ
 func isSafeForMultilineReverseSuffix(re *syntax.Regexp) bool {
-	if !isMultilineLineAnchored(re) {
+	if !isMultilineLineAnchored(re) || canConsumeNewline(re) {
 		return false
 	}
 
@@ -1146,13 +1193,42 @@ func isSafeForMultilineReverseSuffix(re *syntax.Regexp) bool {
 	}
 }
 
+// Rejected multiline suffix patterns need a full forward search. A reverse
+// scan drops line anchors and a bounded lookback can truncate long matches.
+func needsMultilineSuffixNFA(re *syntax.Regexp, extractor *literal.Extractor) bool {
+	re = unwrapCaptures(re)
+	return re != nil && re.Op == syntax.OpConcat && hasMultilineLineAnchor(re) &&
+		slices.ContainsFunc(re.Sub, isWildcardSubexpression) && !extractor.ExtractSuffixes(re).IsEmpty()
+}
+
+// A suffix only identifies the match's line when no part can consume a newline.
+func canConsumeNewline(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpAnyChar:
+		return true
+	case syntax.OpLiteral:
+		return slices.Contains(re.Rune, '\n')
+	case syntax.OpCharClass:
+		return classContainsRune(re.Rune, '\n')
+	}
+	return slices.ContainsFunc(re.Sub, canConsumeNewline)
+}
+
+func isPureMultilineSuffix(re *syntax.Regexp, prefixes, suffixes *literal.Seq) bool {
+	re = unwrapCaptures(re)
+	return re.Op == syntax.OpConcat && len(re.Sub) == 4 && re.Sub[0].Op == syntax.OpBeginLine &&
+		isGreedyLineStar(re.Sub[2]) && prefixes.Len() == 1 && suffixes.Len() == 1 &&
+		exactLineLiteral(re.Sub[1]) == string(prefixes.Get(0).Bytes) &&
+		exactLineLiteral(re.Sub[3]) == string(suffixes.Get(0).Bytes)
+}
+
 // isWildcardOp checks if the op is a wildcard pattern (.*, .+, or [charclass]+)
 func isWildcardOp(re *syntax.Regexp) bool {
 	if re.Op == syntax.OpStar || re.Op == syntax.OpPlus {
 		if len(re.Sub) > 0 {
 			sub := re.Sub[0]
 			// .* or .+
-			if sub.Op == syntax.OpAnyChar || sub.Op == syntax.OpAnyCharNotNL {
+			if sub.Op == syntax.OpAnyCharNotNL {
 				return true
 			}
 			// [charclass]+

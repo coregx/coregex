@@ -102,6 +102,10 @@ func NewReverseSuffixSearcher(
 	suffixLen := len(suffixBytes)
 
 	// Build prefilter from suffix literals
+	if suffixLiterals.Len() > 1 {
+		// Candidate positions must refer to the common suffix used for revEnd.
+		suffixLiterals = literal.NewSeq(literal.NewLiteral(suffixBytes, false))
+	}
 	builder := prefilter.NewBuilder(nil, suffixLiterals)
 	pre := builder.Build()
 	if pre == nil {
@@ -213,7 +217,7 @@ func (s *ReverseSuffixSearcher) Find(haystack []byte) *Match {
 		matchStart := s.reverseDFA.SearchReverse(revCache, haystack, 0, revEnd)
 		if matchStart >= 0 {
 			// Forward verification: get correct greedy match end.
-			matchEnd := s.forwardDFA.SearchAt(fwdCache, haystack, matchStart)
+			matchEnd := s.forwardDFA.SearchAtAnchored(fwdCache, haystack, matchStart)
 			if matchEnd >= 0 {
 				return NewMatch(matchStart, matchEnd, haystack)
 			}
@@ -308,7 +312,7 @@ func (s *ReverseSuffixSearcher) FindAt(haystack []byte, at int) *Match {
 		matchStart := s.reverseDFA.SearchReverseLimited(revCache, haystack, at, suffixEnd, minStart)
 		if matchStart >= 0 {
 			// Forward verification: get correct greedy match end (Issue #124)
-			matchEnd := s.forwardDFA.SearchAt(fwdCache, haystack, matchStart)
+			matchEnd := s.forwardDFA.SearchAtAnchored(fwdCache, haystack, matchStart)
 			if matchEnd >= 0 {
 				return NewMatch(matchStart, matchEnd, haystack)
 			}
@@ -404,7 +408,7 @@ func (s *ReverseSuffixSearcher) findIndicesAtImpl(haystack []byte, at int, fwdCa
 
 		matchStart := s.reverseDFA.SearchReverseLimited(revCache, haystack, at, suffixEnd, minStart)
 		if matchStart >= 0 {
-			matchEnd := s.forwardDFA.SearchAt(fwdCache, haystack, matchStart)
+			matchEnd := s.forwardDFA.SearchAtAnchored(fwdCache, haystack, matchStart)
 			if matchEnd >= 0 {
 				return matchStart, matchEnd, true
 			}

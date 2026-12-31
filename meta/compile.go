@@ -256,7 +256,8 @@ func buildReverseSearchers(
 
 	case UseReverseSuffix:
 		suffixLiterals := extractor.ExtractSuffixes(re)
-		searcher, err := NewReverseSuffixSearcher(nfaEngine, suffixLiterals, dfaConfig, hasDotStarPrefix(re))
+		matchStartZero := suffixLiterals.Len() == 1 && isPureDotStarSuffix(re, suffixLiterals)
+		searcher, err := NewReverseSuffixSearcher(nfaEngine, suffixLiterals, dfaConfig, matchStartZero)
 		if err != nil {
 			result.finalStrategy = UseDFA
 		} else {
@@ -265,7 +266,8 @@ func buildReverseSearchers(
 
 	case UseReverseSuffixSet:
 		suffixLiterals := extractor.ExtractSuffixes(re)
-		searcher, err := NewReverseSuffixSetSearcher(nfaEngine, suffixLiterals, dfaConfig, hasDotStarPrefix(re))
+		matchStartZero := isPureDotStarSuffix(re, suffixLiterals)
+		searcher, err := NewReverseSuffixSetSearcher(nfaEngine, suffixLiterals, dfaConfig, matchStartZero)
 		if err != nil {
 			result.finalStrategy = UseBoth
 		} else {
@@ -296,8 +298,15 @@ func buildReverseSearchers(
 			// Issue #99: Extract prefix literals for fast path verification
 			// For patterns like (?m)^/.*\.php, prefix is "/" - enables O(1) verification
 			prefixLiterals := extractor.ExtractPrefixes(re)
-			searcher.SetPrefixLiterals(prefixLiterals)
+			if isPureMultilineSuffix(re, prefixLiterals, suffixLiterals) {
+				searcher.SetPrefixLiterals(prefixLiterals)
+			}
 			result.multilineReverseSuffixSearcher = searcher
+		}
+
+	case UseDFA, UseBoth:
+		if needsMultilineSuffixNFA(re, extractor) {
+			result.finalStrategy = UseNFA
 		}
 	}
 

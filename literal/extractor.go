@@ -582,6 +582,18 @@ func (e *Extractor) ExtractSuffixes(re *syntax.Regexp) *Seq {
 	return e.extractSuffixes(re, 0)
 }
 
+// extractFoldSuffixes expands case-folded suffix literals only when every
+// variant covers all runes completely (truncated prefixes are unsafe as suffixes).
+func (e *Extractor) extractFoldSuffixes(runes []rune) *Seq {
+	variants := e.expandCaseFoldLiteral(runes)
+	for _, lit := range variants.literals {
+		if !lit.Complete || !utf8.Valid(lit.Bytes) || utf8.RuneCount(lit.Bytes) != len(runes) {
+			return NewSeq()
+		}
+	}
+	return variants
+}
+
 // extractSuffixes is the internal recursive implementation for suffix extraction.
 //
 //nolint:cyclop // complexity from case-fold expansion and OpWordBoundary handling
@@ -599,7 +611,7 @@ func (e *Extractor) extractSuffixes(re *syntax.Regexp, depth int) *Seq {
 		}
 		// Case-insensitive literal: expand case-folding variants
 		if re.Flags&syntax.FoldCase != 0 {
-			return e.expandCaseFoldLiteral(re.Rune)
+			return e.extractFoldSuffixes(re.Rune)
 		}
 		// Direct literal
 		bytes := runeSliceToBytes(re.Rune)
@@ -639,8 +651,8 @@ func (e *Extractor) extractSuffixes(re *syntax.Regexp, depth int) *Seq {
 
 		// Get suffixes from last non-anchor part
 		suffixes := e.extractSuffixes(re.Sub[lastIdx], depth+1)
-		if suffixes.IsEmpty() {
-			return NewSeq()
+		if !suffixes.AllComplete() {
+			return suffixes
 		}
 
 		// Walk backwards through concatenation, extending suffixes with preceding literals
@@ -654,7 +666,7 @@ func (e *Extractor) extractSuffixes(re *syntax.Regexp, depth int) *Seq {
 
 			// Can only extend with literal sub-expressions (U+FFFD excluded:
 			// it has no single byte encoding)
-			if sub.Op != syntax.OpLiteral || containsRuneError(sub.Rune) {
+			if sub.Op != syntax.OpLiteral || sub.Flags&syntax.FoldCase != 0 || containsRuneError(sub.Rune) {
 				// Non-literal encountered: mark all suffixes as incomplete and stop
 				lits := make([]Literal, suffixes.Len())
 				for j := 0; j < suffixes.Len(); j++ {

@@ -3,6 +3,7 @@ package coregex
 import (
 	"fmt"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -28,6 +29,60 @@ func compareReverseWithStdlib(t *testing.T, pattern, input string) {
 	}
 	if got, want := re.ReplaceAllLiteralString(input, "X"), std.ReplaceAllLiteralString(input, "X"); got != want {
 		t.Errorf("pattern %q, input %q: ReplaceAllLiteralString = %q, stdlib = %q", pattern, input, got, want)
+	}
+}
+
+func TestReverseSuffixStdlibParity(t *testing.T) {
+	cases := []struct{ pattern, input string }{
+		{`(?m)^/.*[\w-]+\.php`, "/.php"},
+		{`(?m)^ab.*bc`, "abc"},
+		{`(?m)^ab.*bc`, "abcbc"},
+		{`(?m)^a.*[0-9]+bc`, "axxxbc"},
+		{`(?m)^a.*[0-9]+bc`, "axxxbc\na1bc2bc"},
+		{`(?m)^/.*\.php$`, "/foo.php/bar"},
+		{`(?m)^/.*\.php$`, "/foo.php/bar\n/ok.php\n"},
+		{`(?m)^/.*\.php`, "/a.php/b.php\n/c.php"},
+		{`(?m)^/.*?\.php`, "/a.php/b.php\n/c.php"},
+		{`(?m)^/.+\.php`, "/.php\n/ok.php"},
+		{`(?m)^/(foo|foobar).*\.php`, "/.php\n/foo.php"},
+		{`(?m)^/(?i:foo).*\.php`, "/.php\n/Foo.php"},
+		{`(?ms)^[a-z].*\.php`, "a\n1.php"},
+		{`(?ms)^[a-z].*\.php`, "a\n" + strings.Repeat("1", 125) + ".php"},
+		{`(?ms)^/a.*\.php`, "/a\nfoo.php"},
+		{`(?ms)^/a.*\.php`, "x/a\nfoo.php\n/a\nbar.php"},
+		{`(?ms)^/a.+\.php`, "/a\nfoo.php"},
+		{`(?m)^/.*(?s:.+)[a-z]+\.php`, "/a\nfoo.php"},
+		{`(?m)^/.*\nfoo`, "/a\nfoo"},
+		{`.*[0-9]+\.txt`, "hello.txt"},
+		{`.*[0-9]+\.txt`, "hello.txt 1.txt\n2.txt"},
+		{`.*(?:foo|bar)baz`, "xxxbaz"},
+		{`.*(?:foo|bar)baz`, "xxxbaz foobaz"},
+		{`.*(?:food|good)`, "mood\nfood good"},
+		{`.*[0-9]+\.(txt|log)`, "hello.txt"},
+		{`.*[0-9]+\.(txt|log)`, "hello.txt 1.log\n2.txt"},
+		{`.*?\.txt`, "a.txt b.txt"},
+		{`.*?\.(txt|log)`, "a.txt b.log"},
+		{`.*\nfoo`, "a\nfoo"},
+		{`.*\n(foo|bar)`, "a\nfoo\nb\nbar"},
+		{`(?m).*\.txt$`, "foo.txt bar"},
+		{`(?m).*\.txt$`, strings.Repeat("x", 125) + ".txt\n"},
+		{`(?m).*\.(txt|log)$`, "foo.txt bar\nbaz.log"},
+		{`(?m).*\.(txt|log)$`, strings.Repeat("x", 125) + ".txt\n"},
+		{`(?m)[a-z]+\.txt$`, "foo.txt bar"},
+		{`(?m)[a-z]+\.txt$`, "foo.txt bar.txt"},
+		{`(?m)[a-z]+\.(txt|log)$`, "foo.txt bar"},
+		{`(?m)[a-z]+\.(txt|log)$`, "foo.txt bar.log"},
+		{`(?m)(?:^a){1,2}\.txt`, "xa.txt"},
+		{`.+(?i:foo)(?:bar)`, "xFOObar"},
+		{`.+(?i:a)(?:txt|log)`, "xAtxt"},
+		{`.+(?i:a)(?:txt|log)`, "xalog"},
+		{`.+(?i:abcdefghij)`, "xAbCdEfGhIj"},
+	}
+	for _, c := range cases {
+		t.Run(fmt.Sprintf("%q/%q", c.pattern, c.input), func(t *testing.T) {
+			compareWithStdlib(t, c.pattern, c.input)
+			compareReverseWithStdlib(t, c.pattern, c.input)
+		})
 	}
 }
 
