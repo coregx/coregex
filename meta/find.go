@@ -561,7 +561,7 @@ const fatTeddySmallHaystackThreshold = 64
 // This is the "literal engine bypass" - for exact literal alternations like (foo|bar|baz),
 // Teddy.Find() returns complete matches without needing DFA/NFA verification.
 func (e *Engine) findTeddy(haystack []byte) *Match {
-	if e.prefilter == nil {
+	if e.longest || e.prefilter == nil {
 		return e.findNFA(haystack)
 	}
 
@@ -602,14 +602,14 @@ func (e *Engine) findTeddy(haystack []byte) *Match {
 
 // findTeddyAt searches using Teddy at a specific position.
 func (e *Engine) findTeddyAt(haystack []byte, at int) *Match {
-	if e.prefilter == nil || at >= len(haystack) {
+	if e.longest || e.prefilter == nil || at >= len(haystack) {
 		return e.findNFAAt(haystack, at)
 	}
 
 	// For Fat Teddy with small haystacks, use Aho-Corasick fallback.
 	if e.fatTeddyFallback != nil && len(haystack) < fatTeddySmallHaystackThreshold {
 		atomic.AddUint64(&e.stats.AhoCorasickSearches, 1)
-		match, found := e.fatTeddyFallback.FindAt(haystack, at)
+		match, found := e.fatTeddyFallback.Find(haystack, at)
 		if !found {
 			return nil
 		}
@@ -746,28 +746,14 @@ func (e *Engine) findDigitPrefilterAt(haystack []byte, at int) *Match {
 // This is the "literal engine bypass" for patterns with >32 literals.
 // The automaton performs O(n) multi-pattern matching with ~1.6 GB/s throughput.
 func (e *Engine) findAhoCorasick(haystack []byte) *Match {
-	if e.ahoCorasick == nil {
-		return e.findNFA(haystack)
-	}
-	atomic.AddUint64(&e.stats.AhoCorasickSearches, 1)
-
-	m, found := e.ahoCorasick.Find(haystack, 0)
-	if !found {
-		return nil
-	}
-	return NewMatch(m.Start, m.End, haystack)
+	return e.findAhoCorasickAt(haystack, 0)
 }
 
 // findAhoCorasickAt searches using Aho-Corasick starting at position 'at'.
 func (e *Engine) findAhoCorasickAt(haystack []byte, at int) *Match {
-	if e.ahoCorasick == nil || at >= len(haystack) {
-		return e.findNFAAt(haystack, at)
-	}
-	atomic.AddUint64(&e.stats.AhoCorasickSearches, 1)
-
-	m, found := e.ahoCorasick.Find(haystack, at)
+	start, end, found := e.findIndicesAhoCorasickAt(haystack, at)
 	if !found {
 		return nil
 	}
-	return NewMatch(m.Start, m.End, haystack)
+	return NewMatch(start, end, haystack)
 }

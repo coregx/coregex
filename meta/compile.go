@@ -493,6 +493,10 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 	// Build strategy-specific engines (DFA, reverse searchers, Aho-Corasick, etc.)
 	engines := buildStrategyEngines(strategy, re, nfaEngine, literals, pf, config)
 	strategy = engines.finalStrategy
+	if strategy == UseAhoCorasick && pf == nil {
+		// The prefilter builder skips sets containing literals shorter than three bytes.
+		pf = prefilter.NewAhoCorasickPrefilter(engines.ahoCorasick, true)
+	}
 
 	// Build specialized searchers for character class patterns.
 	// Pass pikevmNFA so BoundedBacktrackers benefit from rune states.
@@ -559,15 +563,7 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 	// for small haystacks (< 64 bytes). This matches Rust regex's minimum_len() approach.
 	var fatTeddyFallback *ahocorasick.Automaton
 	if strategy == UseTeddy {
-		if fatTeddy, ok := pf.(*prefilter.FatTeddy); ok {
-			builder := ahocorasick.NewBuilder()
-			for _, pattern := range fatTeddy.Patterns() {
-				builder.AddPattern(pattern)
-			}
-			if auto, err := builder.Build(); err == nil {
-				fatTeddyFallback = auto
-			}
-		}
+		fatTeddyFallback = buildFatTeddyFallback(pf)
 	}
 
 	// Extract AnchoredLiteralInfo for UseAnchoredLiteral strategy.
@@ -635,6 +631,24 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 	return eng, nil
 }
 
+// buildFatTeddyFallback builds a small-input Aho-Corasick fallback for Fat Teddy.
+// Earliest end implies earliest start only when all patterns have uniform length.
+func buildFatTeddyFallback(pf prefilter.Prefilter) *ahocorasick.Automaton {
+	fatTeddy, ok := pf.(*prefilter.FatTeddy)
+	if !ok || fatTeddy.LiteralLen() == 0 {
+		return nil
+	}
+	builder := ahocorasick.NewBuilder()
+	for _, pattern := range fatTeddy.Patterns() {
+		builder.AddPattern(pattern)
+	}
+	auto, err := builder.Build()
+	if err != nil {
+		return nil
+	}
+	return auto
+}
+
 // adjustForAnchors fixes prefilter for patterns with anchors.
 // Anchors (^, $, \b) require verification that Teddy/AC prefilter can't provide.
 //
@@ -647,7 +661,7 @@ func adjustForAnchors(pf prefilter.Prefilter, strategy Strategy, re *syntax.Rege
 		return pf, strategy
 	}
 
-	hasMultilineAnchor := hasMultilineLineAnchor(re)
+	hasMultilineAnchor := isAlwaysBeginLine(re)
 
 	if pf != nil && pf.IsComplete() {
 		if hasMultilineAnchor && !hasNonLineAnchors(re) {

@@ -411,6 +411,7 @@ func (t *Teddy) FindMatch(haystack []byte, start int) (int, int) {
 
 	// Process candidates
 	for pos != -1 {
+		best := len(t.patterns)
 		// Iterate through all set bits in bucket mask (like Rust's verify64)
 		for bucketMask != 0 {
 			// Find lowest set bit (bucket ID)
@@ -418,13 +419,14 @@ func (t *Teddy) FindMatch(haystack []byte, start int) (int, int) {
 			bucketMask &^= 1 << bucket // Clear the bit
 
 			// Verify patterns in this specific bucket
-			matchPos, patternID := t.verifyBucket(haystack[accumulatedOffset:], pos, bucket)
-			if matchPos != -1 && patternID >= 0 && patternID < len(t.patterns) {
-				// Match found! Return absolute start and end
-				matchStart := start + accumulatedOffset + matchPos
-				matchEnd := matchStart + len(t.patterns[patternID])
-				return matchStart, matchEnd
+			if _, id := t.verifyBucket(haystack[accumulatedOffset:], pos, bucket); id >= 0 {
+				best = min(best, id)
 			}
+		}
+		if best < len(t.patterns) {
+			// Match found! Return absolute start and end
+			matchStart := start + accumulatedOffset + pos
+			return matchStart, matchStart + len(t.patterns[best])
 		}
 
 		// No match at this candidate in any bucket, continue searching

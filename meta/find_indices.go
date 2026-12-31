@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/coregx/coregex/nfa"
+	"github.com/coregx/coregex/prefilter"
 	"github.com/coregx/coregex/simd"
 )
 
@@ -892,6 +893,9 @@ func (e *Engine) findIndicesCompositeSearcherAt(haystack []byte, at int) (int, i
 
 // findIndicesTeddy returns indices using Teddy prefilter - zero alloc.
 func (e *Engine) findIndicesTeddy(haystack []byte) (int, int, bool) {
+	if e.longest {
+		return e.pikeVMSearchAt(haystack, 0)
+	}
 	if e.prefilter == nil {
 		return e.findIndicesNFA(haystack)
 	}
@@ -921,6 +925,9 @@ func (e *Engine) findIndicesTeddy(haystack []byte) (int, int, bool) {
 
 // findIndicesTeddyAt returns indices using Teddy at position - zero alloc.
 func (e *Engine) findIndicesTeddyAt(haystack []byte, at int) (int, int, bool) {
+	if e.longest {
+		return e.pikeVMSearchAt(haystack, at)
+	}
 	if e.prefilter == nil || at >= len(haystack) {
 		return e.findIndicesNFAAt(haystack, at)
 	}
@@ -1087,26 +1094,18 @@ func (e *Engine) findIndicesDigitPrefilterAtWithState(haystack []byte, at int, s
 
 // findIndicesAhoCorasick returns indices using Aho-Corasick - zero alloc.
 func (e *Engine) findIndicesAhoCorasick(haystack []byte) (int, int, bool) {
-	if e.ahoCorasick == nil {
-		return e.findIndicesNFA(haystack)
-	}
-	atomic.AddUint64(&e.stats.AhoCorasickSearches, 1)
-
-	m, found := e.ahoCorasick.Find(haystack, 0)
-	if !found {
-		return -1, -1, false
-	}
-	return m.Start, m.End, true
+	return e.findIndicesAhoCorasickAt(haystack, 0)
 }
 
 // findIndicesAhoCorasickAt returns indices using Aho-Corasick starting at position 'at' - zero alloc.
 func (e *Engine) findIndicesAhoCorasickAt(haystack []byte, at int) (int, int, bool) {
-	if e.ahoCorasick == nil || at >= len(haystack) {
-		return e.findIndicesNFAAt(haystack, at)
+	ac, ok := e.prefilter.(*prefilter.AhoCorasickPrefilter)
+	if e.longest || !ok {
+		return e.pikeVMSearchAt(haystack, at)
 	}
 	atomic.AddUint64(&e.stats.AhoCorasickSearches, 1)
 
-	m, found := e.ahoCorasick.Find(haystack, at)
+	m, found := ac.FindLeftmost(haystack, at)
 	if !found {
 		return -1, -1, false
 	}
@@ -1131,6 +1130,9 @@ func (e *Engine) findIndicesAtWithState(haystack []byte, at int, state *SearchSt
 	// Reverse searchers bind leftmost-first boundaries; Longest needs PikeVM.
 	if e.longest && e.isReverseStrategy() {
 		return e.findIndicesNFAAtWithState(haystack, at, state)
+	}
+	if e.longest && (e.strategy == UseTeddy || e.strategy == UseAhoCorasick) {
+		return e.skipPikeVM(state).SearchAt(haystack, at)
 	}
 
 	switch e.strategy {

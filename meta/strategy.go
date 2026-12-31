@@ -1474,7 +1474,7 @@ func selectLiteralStrategy(literals *literal.Seq, litAnalysis literalAnalysis) S
 	// Patterns with >32 literals exceed Teddy's capacity but Aho-Corasick handles
 	// thousands of patterns with O(n) matching time.
 	// Speedup: 50-500x by using dense array transitions (~1.6 GB/s throughput).
-	if litAnalysis.hasAhoCorasickLiterals && literals.AllComplete() {
+	if litAnalysis.hasAhoCorasickLiterals && literals.AllComplete() && !litAnalysis.hasAnchors {
 		return UseAhoCorasick
 	}
 
@@ -1499,6 +1499,29 @@ func hasAnchorAssertions(re *syntax.Regexp) bool {
 		if hasAnchorAssertions(sub) {
 			return true
 		}
+	}
+	return false
+}
+
+// isAlwaysBeginLine reports whether a single line-start check covers every branch.
+func isAlwaysBeginLine(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpBeginLine:
+		return true
+	case syntax.OpCapture, syntax.OpConcat:
+		for _, sub := range re.Sub[1:] {
+			if hasAnchorAssertions(sub) {
+				return false
+			}
+		}
+		return isAlwaysBeginLine(re.Sub[0])
+	case syntax.OpAlternate:
+		for _, sub := range re.Sub {
+			if !isAlwaysBeginLine(sub) {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -1762,7 +1785,7 @@ func SelectStrategy(n *nfa.NFA, re *syntax.Regexp, literals *literal.Seq, config
 	nfaSize := n.States()
 	litAnalysis := analyzeLiterals(literals, config)
 	litAnalysis.hasAnchors = hasAnchorAssertions(re)
-	litAnalysis.hasNonLineAnchors = litAnalysis.hasAnchors && hasNonLineAnchors(re)
+	litAnalysis.hasNonLineAnchors = litAnalysis.hasAnchors && !isAlwaysBeginLine(re)
 
 	// Check for simple char_class+ patterns (HIGHEST priority for character class patterns)
 	// Patterns like [\w]+, [a-z]+, \d+ use CharClassSearcher: 14-17x faster than BoundedBacktracker
