@@ -175,6 +175,10 @@ func (e *Engine) findNFA(haystack []byte) *Match {
 func (e *Engine) findDFA(haystack []byte) *Match {
 	atomic.AddUint64(&e.stats.DFASearches, 1)
 
+	if e.longest {
+		return e.findNFA(haystack)
+	}
+
 	// If prefilter available, use it to find candidate positions quickly
 	if e.prefilter != nil {
 		pos := e.prefilter.Find(haystack, 0)
@@ -192,8 +196,7 @@ func (e *Engine) findDFA(haystack []byte) *Match {
 			}
 		}
 
-		// Use anchored search from prefilter position - O(m) not O(n)!
-		// This is much faster than searching the entire haystack
+		// Use unanchored search from prefilter position
 		start, end, matched := e.pikeVMSearchAt(haystack, pos)
 		if !matched {
 			return nil
@@ -204,21 +207,20 @@ func (e *Engine) findDFA(haystack []byte) *Match {
 	// Use DFA search with pooled cache
 	state := e.getSearchState()
 	defer e.putSearchState(state)
-	endPos := e.dfa.Find(state.dfaCache, haystack)
-	if endPos == -1 {
+	if e.reverseDFA != nil {
+		start, end, found := e.findIndicesBidirectionalDFACore(haystack, 0, state)
+		if !found {
+			return nil
+		}
+		return NewMatch(start, end, haystack)
+	}
+	if !e.dfa.IsMatch(state.dfaCache, haystack) {
 		return nil
 	}
 
-	// DFA found match ending at endPos - use reverse search to find start
-	// This is O(m) where m = match length, not O(n)
-	// For patterns without prefilter, estimate start position
-	// and search from there
-	estimatedStart := 0
-	if endPos > 100 {
-		// For long haystacks, start search closer to the match end
-		estimatedStart = endPos - 100
-	}
-	start, end, matched := e.skipPikeVM(state).SearchAt(haystack, estimatedStart)
+	// Forward DFA confirmed a match exists without bounding its start;
+	// scan from 0 so matches longer than 100 bytes are never clipped.
+	start, end, matched := e.skipPikeVM(state).SearchAt(haystack, 0)
 	if !matched {
 		return nil
 	}
@@ -227,17 +229,23 @@ func (e *Engine) findDFA(haystack []byte) *Match {
 
 // findAdaptive tries prefilter+DFA first, falls back to NFA on failure.
 func (e *Engine) findAdaptive(haystack []byte) *Match {
+	if e.longest {
+		return e.findNFA(haystack)
+	}
+
 	// Use prefilter if available for fast candidate finding
 	if e.prefilter != nil && e.dfa != nil {
-		// Check if prefilter can return match bounds directly (e.g., Teddy)
-		if mf, ok := e.prefilter.(prefilter.MatchFinder); ok {
-			start, end := mf.FindMatch(haystack, 0)
-			if start == -1 {
-				return nil
+		// Only return prefilter MatchFinder bounds directly when prefilter is complete.
+		if e.prefilter.IsComplete() {
+			if mf, ok := e.prefilter.(prefilter.MatchFinder); ok {
+				start, end := mf.FindMatch(haystack, 0)
+				if start == -1 {
+					return nil
+				}
+				atomic.AddUint64(&e.stats.PrefilterHits, 1)
+				atomic.AddUint64(&e.stats.DFASearches, 1)
+				return NewMatch(start, end, haystack)
 			}
-			atomic.AddUint64(&e.stats.PrefilterHits, 1)
-			atomic.AddUint64(&e.stats.DFASearches, 1)
-			return NewMatch(start, end, haystack)
 		}
 
 		// Standard prefilter path
@@ -258,7 +266,7 @@ func (e *Engine) findAdaptive(haystack []byte) *Match {
 			}
 		}
 
-		// Use anchored search from prefilter position - O(m) not O(n)!
+		// Search from prefilter position
 		start, end, matched := e.pikeVMSearchAt(haystack, pos)
 		if !matched {
 			return nil
@@ -270,27 +278,29 @@ func (e *Engine) findAdaptive(haystack []byte) *Match {
 	if e.dfa != nil {
 		atomic.AddUint64(&e.stats.DFASearches, 1)
 		state := e.getSearchState()
-		endPos := e.dfa.Find(state.dfaCache, haystack)
-		if endPos != -1 {
-			// DFA succeeded - get exact match bounds from NFA
-			// Use estimated start position for O(m) search instead of O(n)
-			estimatedStart := 0
-			if endPos > 100 {
-				estimatedStart = endPos - 100
+		if e.reverseDFA != nil {
+			start, end, found := e.findIndicesBidirectionalDFACore(haystack, 0, state)
+			e.putSearchState(state)
+			if !found {
+				return nil
 			}
-			start, end, matched := e.skipPikeVM(state).SearchAt(haystack, estimatedStart)
+			return NewMatch(start, end, haystack)
+		}
+		if e.dfa.IsMatch(state.dfaCache, haystack) {
+			start, end, matched := e.skipPikeVM(state).SearchAt(haystack, 0)
 			e.putSearchState(state)
 			if !matched {
 				return nil
 			}
 			return NewMatch(start, end, haystack)
 		}
-		// DFA failed (might be cache full) - check cache stats
+		// DFA confirmed no match (internally falls back to NFA on cache limit)
 		size, capacity, _, _, _ := e.dfa.CacheStats(state.dfaCache)
 		e.putSearchState(state)
 		if size >= int(capacity)*9/10 { // 90% full
 			atomic.AddUint64(&e.stats.DFACacheFull, 1)
 		}
+		return nil
 	}
 
 	// Fall back to NFA
@@ -312,6 +322,10 @@ func (e *Engine) findNFAAt(haystack []byte, at int) *Match {
 // This preserves absolute positions for correct anchor handling.
 func (e *Engine) findDFAAt(haystack []byte, at int) *Match {
 	atomic.AddUint64(&e.stats.DFASearches, 1)
+
+	if e.longest {
+		return e.findNFAAt(haystack, at)
+	}
 
 	// If prefilter available and complete, use literal fast path
 	if e.prefilter != nil && e.prefilter.IsComplete() {
@@ -335,16 +349,21 @@ func (e *Engine) findDFAAt(haystack []byte, at int) *Match {
 		return NewMatch(start, end, haystack)
 	}
 
-	// Use DFA search with FindAt and pooled cache
+	// Use DFA search with pooled cache
 	state := e.getSearchState()
 	defer e.putSearchState(state)
-	pos := e.dfa.FindAt(state.dfaCache, haystack, at)
-	if pos == -1 {
+	if e.reverseDFA != nil {
+		start, end, found := e.findIndicesBidirectionalDFACore(haystack, at, state)
+		if !found {
+			return nil
+		}
+		return NewMatch(start, end, haystack)
+	}
+	if !e.dfa.IsMatchAt(state.dfaCache, haystack, at) {
 		return nil
 	}
 
-	// DFA returns end position, but doesn't track start position
-	// Fall back to NFA to get exact match bounds
+	// DFA confirmed match exists; fall back to NFA for exact match bounds
 	start, end, matched := e.skipPikeVM(state).SearchAt(haystack, at)
 	if !matched {
 		return nil
@@ -354,26 +373,37 @@ func (e *Engine) findDFAAt(haystack []byte, at int) *Match {
 
 // findAdaptiveAt tries DFA first at a specific position, falls back to NFA on failure.
 func (e *Engine) findAdaptiveAt(haystack []byte, at int) *Match {
+	if e.longest {
+		return e.findNFAAt(haystack, at)
+	}
+
 	// Try DFA first
 	if e.dfa != nil {
 		atomic.AddUint64(&e.stats.DFASearches, 1)
 		state := e.getSearchState()
-		pos := e.dfa.FindAt(state.dfaCache, haystack, at)
-		if pos != -1 {
-			// DFA succeeded - need to find start position from NFA
+		if e.reverseDFA != nil {
+			start, end, found := e.findIndicesBidirectionalDFACore(haystack, at, state)
+			e.putSearchState(state)
+			if !found {
+				return nil
+			}
+			return NewMatch(start, end, haystack)
+		}
+		if e.dfa.IsMatchAt(state.dfaCache, haystack, at) {
 			start, end, matched := e.skipPikeVM(state).SearchAt(haystack, at)
 			e.putSearchState(state)
 			if matched {
 				return NewMatch(start, end, haystack)
 			}
-		} else {
-			// DFA failed (might be cache full) - check cache stats
-			size, capacity, _, _, _ := e.dfa.CacheStats(state.dfaCache)
-			e.putSearchState(state)
-			if size >= int(capacity)*9/10 { // 90% full
-				atomic.AddUint64(&e.stats.DFACacheFull, 1)
-			}
+			return nil
 		}
+		// DFA confirmed no match (internally falls back to NFA on cache limit)
+		size, capacity, _, _, _ := e.dfa.CacheStats(state.dfaCache)
+		e.putSearchState(state)
+		if size >= int(capacity)*9/10 { // 90% full
+			atomic.AddUint64(&e.stats.DFACacheFull, 1)
+		}
+		return nil
 	}
 
 	// Fall back to NFA

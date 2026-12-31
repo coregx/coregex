@@ -130,42 +130,19 @@ func (e *Engine) findIndicesNFA(haystack []byte) (int, int, bool) {
 	state := e.getSearchState()
 	defer e.putSearchState(state)
 
-	// Use prefilter for candidate skip-ahead if available.
-	// Prefilter finds PREFIX positions → NFA/BT verifies full match from there.
-	// Safe for both complete and incomplete prefilters — as long as all
-	// alternation branches are represented in the literal set.
-	//
-	// NOT safe for partial-coverage prefilters (overflow truncated branches):
-	// candidate loop would miss unrepresented branches entirely.
-	// Rust avoids this by integrating prefilter inside PikeVM as skip-ahead
-	// (not as an external correctness gate). See pikevm.rs:1293-1299.
+	// Use prefilter for skip-ahead if available (safe unless partial coverage).
+	// SearchAt/SearchWithSlotTableAt are unanchored and scan past false positives,
+	// so one search from the first candidate avoids O(n^2) rescans.
 	if e.prefilter != nil && !e.prefilterPartialCoverage {
-		at := 0
-		for at < len(haystack) {
-			// Find next candidate position via prefilter
-			pos := e.prefilter.Find(haystack, at)
-			if pos == -1 {
-				return -1, -1, false // No more candidates
-			}
-			atomic.AddUint64(&e.stats.PrefilterHits, 1)
-
-			// Try to match at candidate position
-			var start, end int
-			var found bool
-			if useBT && e.boundedBacktracker.CanHandle(len(haystack)-pos) {
-				start, end, found = e.boundedBacktracker.SearchAtWithState(haystack, pos, state.backtracker)
-			} else {
-				start, end, found = state.pikevm.SearchWithSlotTableAt(haystack, pos, nfa.SearchModeFind)
-			}
-			if found {
-				return start, end, true
-			}
-
-			// Move past this position
-			atomic.AddUint64(&e.stats.PrefilterMisses, 1)
-			at = pos + 1
+		pos := e.prefilter.Find(haystack, 0)
+		if pos == -1 {
+			return -1, -1, false
 		}
-		return -1, -1, false
+		atomic.AddUint64(&e.stats.PrefilterHits, 1)
+		if useBT && e.boundedBacktracker.CanHandle(len(haystack)-pos) {
+			return e.boundedBacktracker.SearchAtWithState(haystack, pos, state.backtracker)
+		}
+		return state.pikevm.SearchWithSlotTableAt(haystack, pos, nfa.SearchModeFind)
 	}
 
 	// No prefilter: use BoundedBacktracker if available and safe
@@ -191,30 +168,17 @@ func (e *Engine) findIndicesNFAAt(haystack []byte, at int) (int, int, bool) {
 	state := e.getSearchState()
 	defer e.putSearchState(state)
 
-	// Use prefilter candidate loop — safe unless partial coverage (overflow)
+	// Use prefilter skip-ahead — safe unless partial coverage (overflow).
 	if e.prefilter != nil && !e.prefilterPartialCoverage {
-		for at < len(haystack) {
-			pos := e.prefilter.Find(haystack, at)
-			if pos == -1 {
-				return -1, -1, false
-			}
-			atomic.AddUint64(&e.stats.PrefilterHits, 1)
-
-			var start, end int
-			var found bool
-			if useBT && e.boundedBacktracker.CanHandle(len(haystack)-pos) {
-				start, end, found = e.boundedBacktracker.SearchAtWithState(haystack, pos, state.backtracker)
-			} else {
-				start, end, found = state.pikevm.SearchWithSlotTableAt(haystack, pos, nfa.SearchModeFind)
-			}
-			if found {
-				return start, end, true
-			}
-
-			atomic.AddUint64(&e.stats.PrefilterMisses, 1)
-			at = pos + 1
+		pos := e.prefilter.Find(haystack, at)
+		if pos == -1 {
+			return -1, -1, false
 		}
-		return -1, -1, false
+		atomic.AddUint64(&e.stats.PrefilterHits, 1)
+		if useBT && e.boundedBacktracker.CanHandle(len(haystack)-pos) {
+			return e.boundedBacktracker.SearchAtWithState(haystack, pos, state.backtracker)
+		}
+		return state.pikevm.SearchWithSlotTableAt(haystack, pos, nfa.SearchModeFind)
 	}
 
 	// No prefilter or incomplete: use BoundedBacktracker if available and safe
@@ -415,6 +379,10 @@ func (e *Engine) findIndicesDFAAtWithState(haystack []byte, at int, state *Searc
 // findIndicesAdaptiveAtWithState tries prefilter+DFA first, falls back to NFA.
 // Reuses provided SearchState to eliminate per-match sync.Pool overhead.
 func (e *Engine) findIndicesAdaptiveAtWithState(haystack []byte, at int, state *SearchState) (int, int, bool) {
+	if e.longest {
+		return state.pikevm.SearchAt(haystack, at)
+	}
+
 	// Use prefilter if available for fast candidate finding
 	if e.prefilter != nil && e.dfa != nil {
 		pos := e.prefilter.Find(haystack, at)
@@ -439,36 +407,42 @@ func (e *Engine) findIndicesAdaptiveAtWithState(haystack []byte, at int, state *
 	// Try DFA without prefilter
 	if e.dfa != nil {
 		atomic.AddUint64(&e.stats.DFASearches, 1)
-		endPos := e.dfa.FindAt(state.dfaCache, haystack, at)
-		if endPos != -1 {
-			// Use estimated start for O(m) search
-			estimatedStart := at
-			if endPos > at+100 {
-				estimatedStart = endPos - 100
-			}
-			return state.pikevm.SearchAt(haystack, estimatedStart)
+		if e.reverseDFA != nil {
+			return e.findIndicesBidirectionalDFACore(haystack, at, state)
+		}
+		if e.dfa.IsMatchAt(state.dfaCache, haystack, at) {
+			// Forward DFA confirms a match exists without bounding its start;
+			// scan from 'at' so matches longer than 100 bytes are never clipped.
+			return state.pikevm.SearchAt(haystack, at)
 		}
 		size, capacity, _, _, _ := e.dfa.CacheStats(state.dfaCache)
 		if size >= int(capacity)*9/10 {
 			atomic.AddUint64(&e.stats.DFACacheFull, 1)
 		}
+		return -1, -1, false
 	}
 	return e.findIndicesNFAAtWithState(haystack, at, state)
 }
 
 // findIndicesAdaptive tries prefilter+DFA first, falls back to NFA - zero alloc.
 func (e *Engine) findIndicesAdaptive(haystack []byte) (int, int, bool) {
+	if e.longest {
+		return e.pikeVMSearchAt(haystack, 0)
+	}
+
 	// Use prefilter if available for fast candidate finding
 	if e.prefilter != nil && e.dfa != nil {
-		// Check if prefilter can return match bounds directly (e.g., Teddy)
-		if mf, ok := e.prefilter.(interface{ FindMatch([]byte, int) (int, int) }); ok {
-			start, end := mf.FindMatch(haystack, 0)
-			if start == -1 {
-				return -1, -1, false
+		// Only return prefilter MatchFinder bounds directly when prefilter is complete.
+		if e.prefilter.IsComplete() {
+			if mf, ok := e.prefilter.(interface{ FindMatch([]byte, int) (int, int) }); ok {
+				start, end := mf.FindMatch(haystack, 0)
+				if start == -1 {
+					return -1, -1, false
+				}
+				atomic.AddUint64(&e.stats.PrefilterHits, 1)
+				atomic.AddUint64(&e.stats.DFASearches, 1)
+				return start, end, true
 			}
-			atomic.AddUint64(&e.stats.PrefilterHits, 1)
-			atomic.AddUint64(&e.stats.DFASearches, 1)
-			return start, end, true
 		}
 
 		// Standard prefilter path
@@ -496,14 +470,13 @@ func (e *Engine) findIndicesAdaptive(haystack []byte) (int, int, bool) {
 	if e.dfa != nil {
 		atomic.AddUint64(&e.stats.DFASearches, 1)
 		state := e.getSearchState()
-		endPos := e.dfa.Find(state.dfaCache, haystack)
-		if endPos != -1 {
-			// Use estimated start position for O(m) search instead of O(n)
-			estimatedStart := 0
-			if endPos > 100 {
-				estimatedStart = endPos - 100
-			}
-			start, end, found := e.skipPikeVM(state).SearchAt(haystack, estimatedStart)
+		if e.reverseDFA != nil {
+			start, end, found := e.findIndicesBidirectionalDFACore(haystack, 0, state)
+			e.putSearchState(state)
+			return start, end, found
+		}
+		if e.dfa.IsMatch(state.dfaCache, haystack) {
+			start, end, found := e.skipPikeVM(state).SearchAt(haystack, 0)
 			e.putSearchState(state)
 			return start, end, found
 		}
@@ -512,12 +485,17 @@ func (e *Engine) findIndicesAdaptive(haystack []byte) (int, int, bool) {
 		if size >= int(capacity)*9/10 {
 			atomic.AddUint64(&e.stats.DFACacheFull, 1)
 		}
+		return -1, -1, false
 	}
 	return e.findIndicesNFA(haystack)
 }
 
 // findIndicesAdaptiveAt tries prefilter+DFA first at position, falls back to NFA - zero alloc.
 func (e *Engine) findIndicesAdaptiveAt(haystack []byte, at int) (int, int, bool) {
+	if e.longest {
+		return e.pikeVMSearchAt(haystack, at)
+	}
+
 	// Use prefilter if available for fast candidate finding
 	if e.prefilter != nil && e.dfa != nil {
 		pos := e.prefilter.Find(haystack, at)
@@ -543,14 +521,13 @@ func (e *Engine) findIndicesAdaptiveAt(haystack []byte, at int) (int, int, bool)
 	if e.dfa != nil {
 		atomic.AddUint64(&e.stats.DFASearches, 1)
 		state := e.getSearchState()
-		endPos := e.dfa.FindAt(state.dfaCache, haystack, at)
-		if endPos != -1 {
-			// Use estimated start for O(m) search
-			estimatedStart := at
-			if endPos > at+100 {
-				estimatedStart = endPos - 100
-			}
-			start, end, found := e.skipPikeVM(state).SearchAt(haystack, estimatedStart)
+		if e.reverseDFA != nil {
+			start, end, found := e.findIndicesBidirectionalDFACore(haystack, at, state)
+			e.putSearchState(state)
+			return start, end, found
+		}
+		if e.dfa.IsMatchAt(state.dfaCache, haystack, at) {
+			start, end, found := e.skipPikeVM(state).SearchAt(haystack, at)
 			e.putSearchState(state)
 			return start, end, found
 		}
@@ -559,6 +536,7 @@ func (e *Engine) findIndicesAdaptiveAt(haystack []byte, at int) (int, int, bool)
 		if size >= int(capacity)*9/10 {
 			atomic.AddUint64(&e.stats.DFACacheFull, 1)
 		}
+		return -1, -1, false
 	}
 	return e.findIndicesNFAAt(haystack, at)
 }
@@ -1181,31 +1159,18 @@ func (e *Engine) findIndicesNFAAtWithState(haystack []byte, at int, state *Searc
 	// BoundedBacktracker can be used for Find operations only when safe
 	useBT := e.boundedBacktracker != nil && !e.canMatchEmpty
 
-	// Use prefilter candidate loop — safe unless partial coverage (overflow).
-	// Partial-coverage prefilters would miss unrepresented branches.
+	// Use prefilter skip-ahead — safe unless partial coverage (overflow).
+	// SearchAt/SearchWithSlotTableAt are unanchored and scan past false positives.
 	if e.prefilter != nil && !e.prefilterPartialCoverage {
-		for at < len(haystack) {
-			pos := e.prefilter.Find(haystack, at)
-			if pos == -1 {
-				return -1, -1, false
-			}
-			atomic.AddUint64(&e.stats.PrefilterHits, 1)
-
-			var start, end int
-			var found bool
-			if useBT && e.boundedBacktracker.CanHandle(len(haystack)-pos) {
-				start, end, found = e.boundedBacktracker.SearchAtWithState(haystack, pos, state.backtracker)
-			} else {
-				start, end, found = state.pikevm.SearchWithSlotTableAt(haystack, pos, nfa.SearchModeFind)
-			}
-			if found {
-				return start, end, true
-			}
-
-			atomic.AddUint64(&e.stats.PrefilterMisses, 1)
-			at = pos + 1
+		pos := e.prefilter.Find(haystack, at)
+		if pos == -1 {
+			return -1, -1, false
 		}
-		return -1, -1, false
+		atomic.AddUint64(&e.stats.PrefilterHits, 1)
+		if useBT && e.boundedBacktracker.CanHandle(len(haystack)-pos) {
+			return e.boundedBacktracker.SearchAtWithState(haystack, pos, state.backtracker)
+		}
+		return state.pikevm.SearchWithSlotTableAt(haystack, pos, nfa.SearchModeFind)
 	}
 
 	// No prefilter or incomplete: use BoundedBacktracker if available and safe
