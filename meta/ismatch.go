@@ -86,34 +86,21 @@ func (e *Engine) isMatchNFA(haystack []byte) bool {
 	state := e.getSearchState()
 	defer e.putSearchState(state)
 
-	// Use prefilter for skip-ahead if available
-	if e.prefilter != nil {
-		at := 0
-		for at < len(haystack) {
-			// Find next candidate position via prefilter
-			pos := e.prefilter.Find(haystack, at)
-			if pos == -1 {
-				return false // No more candidates
-			}
-			atomic.AddUint64(&e.stats.PrefilterHits, 1)
-
-			// Try to match at candidate position
-			// Prefer BoundedBacktracker for small inputs (2-3x faster)
-			var found bool
-			if useBT && e.boundedBacktracker.CanHandle(len(haystack)-pos) {
-				_, _, found = e.boundedBacktracker.SearchAtWithState(haystack, pos, state.backtracker)
-			} else {
-				_, _, found = state.pikevm.SearchAt(haystack, pos)
-			}
-			if found {
-				return true
-			}
-
-			// Move past this position
-			atomic.AddUint64(&e.stats.PrefilterMisses, 1)
-			at = pos + 1
+	// Use prefilter for skip-ahead if available (safe unless partial coverage).
+	// SearchAt is unanchored and scans past false positives, so a single call
+	// from the first candidate avoids O(n^2) re-scanning on repeated misses.
+	if e.prefilter != nil && !e.prefilterPartialCoverage {
+		pos := e.prefilter.Find(haystack, 0)
+		if pos == -1 {
+			return false
 		}
-		return false
+		atomic.AddUint64(&e.stats.PrefilterHits, 1)
+		if useBT && e.boundedBacktracker.CanHandle(len(haystack)-pos) {
+			_, _, found := e.boundedBacktracker.SearchAtWithState(haystack, pos, state.backtracker)
+			return found
+		}
+		_, _, found := state.pikevm.SearchAt(haystack, pos)
+		return found
 	}
 
 	// No prefilter: use BoundedBacktracker if available, else PikeVM

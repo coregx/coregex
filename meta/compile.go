@@ -194,9 +194,9 @@ func buildReverseDFA(
 ) strategyEngines {
 	// Reverse NFA construction turns StateLook assertions into epsilon edges.
 	// A reverse start search is exact only when the reverse NFA does not drop an
-	// assertion that constrains the match (word boundaries, the invalid-UTF-8
+	// assertion that constrains the match (anchors/word boundaries, invalid-UTF-8
 	// guard); leave reverseDFA nil so callers take their exact forward/PikeVM paths.
-	if hasWordBoundary(re) || hasUnsafeLookInvalidUTF8AllowCoveringClass(re) {
+	if hasAnchorAssertions(re) || hasUnsafeLookInvalidUTF8AllowCoveringClass(re) {
 		return result
 	}
 
