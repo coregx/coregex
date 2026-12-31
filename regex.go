@@ -44,6 +44,7 @@ import (
 	"io"
 	"iter"
 	"regexp/syntax"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -90,6 +91,7 @@ func stringToBytes(s string) []byte {
 type Regex struct {
 	engine  *meta.Engine
 	pattern string
+	config  meta.Config
 	longest bool // if true, prefer leftmost-longest match (POSIX semantics)
 }
 
@@ -124,6 +126,7 @@ func Compile(pattern string) (*Regex, error) {
 	return &Regex{
 		engine:  engine,
 		pattern: pattern,
+		config:  meta.DefaultConfig(),
 	}, nil
 }
 
@@ -161,6 +164,7 @@ func CompilePOSIX(pattern string) (*Regex, error) {
 	re := &Regex{
 		engine:  engine,
 		pattern: pattern,
+		config:  config,
 	}
 	re.Longest()
 	return re, nil
@@ -218,6 +222,7 @@ func CompileWithConfig(pattern string, config meta.Config) (*Regex, error) {
 	return &Regex{
 		engine:  engine,
 		pattern: pattern,
+		config:  config,
 	}, nil
 }
 
@@ -494,12 +499,62 @@ func (r *Regex) Longest() {
 //	prefix2, complete2 := re2.LiteralPrefix()
 //	// prefix2 = "Hello", complete2 = true
 func (r *Regex) LiteralPrefix() (prefix string, complete bool) {
-	re, err := syntax.Parse(r.pattern, syntax.Perl)
+	flags := syntax.Perl
+	if r.config.POSIX {
+		flags = syntax.POSIX
+	}
+	re, err := syntax.Parse(r.pattern, flags)
 	if err != nil {
 		return "", false
 	}
 	re = re.Simplify()
-	return literalPrefix(re)
+	if prefix, complete := literalPrefix(re); complete {
+		before, _, hasRuneError := strings.Cut(prefix, "\ufffd")
+		return before, !hasRuneError
+	}
+
+	prog, err := syntax.Compile(re)
+	if err != nil {
+		return "", false
+	}
+	if !r.config.POSIX && prog.StartCond()&syntax.EmptyBeginText != 0 {
+		if p, ok := anchoredProgPrefix(prog); p != "" || ok {
+			return p, ok
+		}
+	}
+	return prog.Prefix()
+}
+
+// anchoredProgPrefix extracts the literal prefix following a leading text anchor
+// (\A or non-multiline ^), matching stdlib regexp's onePassPrefix rules without
+// importing package regexp.
+func anchoredProgPrefix(prog *syntax.Prog) (string, bool) {
+	pc := uint32(prog.Start)
+	i := &prog.Inst[pc]
+	if i.Op != syntax.InstEmptyWidth || syntax.EmptyOp(i.Arg)&syntax.EmptyBeginText == 0 {
+		return "", false
+	}
+	pc = i.Out
+	i = &prog.Inst[pc]
+	for i.Op == syntax.InstNop {
+		pc = i.Out
+		i = &prog.Inst[pc]
+	}
+	if (i.Op != syntax.InstRune && i.Op != syntax.InstRune1) || len(i.Rune) != 1 ||
+		syntax.Flags(i.Arg)&syntax.FoldCase != 0 || i.Rune[0] == utf8.RuneError {
+		return "", false
+	}
+	var buf strings.Builder
+	for (i.Op == syntax.InstRune || i.Op == syntax.InstRune1) && len(i.Rune) == 1 &&
+		syntax.Flags(i.Arg)&syntax.FoldCase == 0 && i.Rune[0] != utf8.RuneError {
+		buf.WriteRune(i.Rune[0])
+		pc = i.Out
+		i = &prog.Inst[pc]
+	}
+	complete := i.Op == syntax.InstEmptyWidth &&
+		syntax.EmptyOp(i.Arg)&syntax.EmptyEndText != 0 &&
+		prog.Inst[i.Out].Op == syntax.InstMatch
+	return buf.String(), complete
 }
 
 // literalPrefix extracts the literal prefix from a parsed regex AST.
@@ -1623,7 +1678,7 @@ func (r *Regex) Copy() *Regex {
 	// Create a new Regex with the same pattern
 	// Note: This re-compiles the pattern, which is slightly slower than
 	// sharing the internal engine, but ensures complete independence.
-	re, err := Compile(r.pattern)
+	re, err := CompileWithConfig(r.pattern, r.config)
 	if err != nil {
 		// This should never happen since the pattern was already compiled
 		return nil
@@ -1673,15 +1728,7 @@ func (r *Regex) MatchReader(reader io.RuneReader) bool {
 // A return value of nil indicates no match.
 func (r *Regex) FindReaderIndex(reader io.RuneReader) []int {
 	// Read all runes into a string and find
-	var runes []rune
-	for {
-		rn, _, err := reader.ReadRune()
-		if err != nil {
-			break
-		}
-		runes = append(runes, rn)
-	}
-	return r.FindStringIndex(string(runes))
+	return findReaderIndex(reader, r.FindStringIndex)
 }
 
 // FindReaderSubmatchIndex returns a slice holding the index pairs
@@ -1692,15 +1739,38 @@ func (r *Regex) FindReaderIndex(reader io.RuneReader) []int {
 // A return value of nil indicates no match.
 func (r *Regex) FindReaderSubmatchIndex(reader io.RuneReader) []int {
 	// Read all runes into a string and find
-	var runes []rune
+	return findReaderIndex(reader, r.FindStringSubmatchIndex)
+}
+
+func findReaderIndex(reader io.RuneReader, find func(string) []int) []int {
+	var buf strings.Builder
+	// Record cumulative corrections only where re-encoding changes byte width.
+	type correction struct{ end, delta int }
+	var offsets []correction
+	delta := 0
 	for {
-		rn, _, err := reader.ReadRune()
+		rn, size, err := reader.ReadRune()
 		if err != nil {
 			break
 		}
-		runes = append(runes, rn)
+		if n, _ := buf.WriteRune(rn); n != size {
+			delta += size - n
+			offsets = append(offsets, correction{buf.Len(), delta})
+		}
 	}
-	return r.FindStringSubmatchIndex(string(runes))
+	loc := find(buf.String())
+	if len(offsets) != 0 {
+		for i, pos := range loc {
+			if pos < 0 {
+				continue
+			}
+			j := sort.Search(len(offsets), func(j int) bool { return offsets[j].end > pos })
+			if j > 0 {
+				loc[i] += offsets[j-1].delta
+			}
+		}
+	}
+	return loc
 }
 
 // MatchReader reports whether the text returned by the RuneReader
