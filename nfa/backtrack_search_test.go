@@ -326,6 +326,54 @@ func TestBacktracker_Unicode(t *testing.T) {
 	}
 }
 
+func TestBacktrackerRuneBoundaries(t *testing.T) {
+	std := regexp.MustCompile(`\B`)
+	bt := NewBoundedBacktracker(compileNFAForTest(`\B`))
+	state := NewBacktrackerState()
+	for _, input := range []string{"", "aéa", "a中a", "a😀a", "aé中a", "a😀", "a\x80\x80a", "a\xe2\x82a"} {
+		haystack := []byte(input)
+		if got, want := bt.IsMatchWithState(haystack, state), std.Match(haystack); got != want {
+			t.Errorf("IsMatch(%q) = %v, want %v", input, got, want)
+		}
+		// Include offsets inside valid runes and at standalone invalid bytes.
+		matches := std.FindAllIndex(haystack, -1)
+		for at := 0; at <= len(haystack); at++ {
+			for len(matches) > 0 && matches[0][0] < at {
+				matches = matches[1:]
+			}
+			want := -1
+			if len(matches) > 0 {
+				want = matches[0][0]
+			}
+			start, end, ok := bt.SearchAtWithState(haystack, at, state)
+			if ok != (want >= 0) || start != want || end != want {
+				t.Errorf("SearchAt(%q, %d) = (%d, %d, %v), want position %d", input, at, start, end, ok, want)
+			}
+		}
+	}
+}
+
+func TestBacktrackerStartAnchors(t *testing.T) {
+	input := []byte("a\nx")
+	for _, pattern := range []string{`^x`, `\Ax`, `(?m)^x`} {
+		n := compileNFAForTest(pattern)
+		if got, want := n.IsAlwaysAnchored(), pattern != `(?m)^x`; got != want {
+			t.Errorf("%s: IsAlwaysAnchored = %v, want %v", pattern, got, want)
+		}
+		bt := NewBoundedBacktracker(n)
+		want := regexp.MustCompile(pattern).FindIndex(input)
+		if bt.IsMatch(input) != (want != nil) {
+			t.Errorf("%s: IsMatch disagrees with stdlib", pattern)
+		}
+		for _, at := range []int{0, 2} {
+			start, end, ok := bt.SearchAt(input, at)
+			if ok != (want != nil) || ok && (start != want[0] || end != want[1]) {
+				t.Errorf("%s: SearchAt(%d) = (%d, %d, %v), want %v", pattern, at, start, end, ok, want)
+			}
+		}
+	}
+}
+
 // TestBacktracker_LargeInput_NotHandled tests graceful rejection of oversized inputs.
 func TestBacktracker_LargeInput_NotHandled(t *testing.T) {
 	nfa := compileNFAForTest(`\w+`)
