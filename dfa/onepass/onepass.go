@@ -27,6 +27,8 @@ package onepass
 
 import (
 	"errors"
+	"regexp/syntax"
+
 	"github.com/coregx/coregex/nfa"
 )
 
@@ -64,32 +66,23 @@ type DFA struct {
 	// Maps each byte to a class ID [0, alphabetLen)
 	classes *nfa.ByteClasses
 
-	// Alphabet size (number of byte equivalence classes)
-	alphabetLen int
-
-	// Stride for indexing: next power of 2 >= alphabetLen
-	// Enables fast indexing: table[sid << stride2 + class]
-	stride  int
-	stride2 uint // log2(stride) for shift operations
+	// Log2 of the row stride, for indexing table[sid << stride2 + class].
+	stride2 uint
 
 	// Start state ID (always anchored)
 	startState StateID
 
-	// Match states bitmap for O(1) match detection
-	// matchStates[sid] is true if state sid is a match state
-	matchStates []bool
-
-	// Match slots: slots to apply when reaching each match state
-	// matchSlots[sid] contains the slot mask for match state sid
-	// These slots represent capture positions at the match (END positions)
-	matchSlots []uint32
-
-	// Minimum match state ID for fast match detection
-	// States with ID >= minMatchID are match states
-	minMatchID StateID
-
-	// State count
+	states     []dfaState
 	stateCount int
+}
+
+// A match and a consuming transition from the same state can have
+// different assertions and capture updates.
+type dfaState struct {
+	match       bool
+	matchLook   syntax.EmptyOp
+	matchSlots  uint32
+	invalidUTF8 Transition
 }
 
 // Cache holds per-search state for capture groups.
@@ -99,13 +92,19 @@ type Cache struct {
 	// slots stores capture group positions: [start0, end0, start1, end1, ...]
 	// Group 0 is the entire match, groups 1+ are explicit captures
 	slots []int
+
+	// saved holds the last accepted prefix if a continuation changes slots.
+	saved []int
 }
 
 // NewCache creates a new cache for the given number of capture groups.
 // numCaptures includes group 0 (entire match).
 func NewCache(numCaptures int) *Cache {
+	n := numCaptures * 2
+	buf := make([]int, 2*n)
 	return &Cache{
-		slots: make([]int, numCaptures*2),
+		slots: buf[:n:n],
+		saved: buf[n:],
 	}
 }
 
@@ -133,51 +132,44 @@ func (d *DFA) NumCaptures() int {
 func (d *DFA) IsMatch(input []byte) bool {
 	state := d.startState
 
-	for pos, b := range input {
-		class := d.classes.Get(b)
-		trans := d.getTransition(state, class)
-
-		if trans.NeedsInvalidUTF8Check() && !nfa.IsInvalidUTF8Position(input, pos) {
+	for pos := 0; ; pos++ {
+		if d.states[state].matchesAt(input, pos) {
+			return true
+		}
+		if pos == len(input) {
 			return false
+		}
+		trans := d.getTransition(state, d.classes.Get(input[pos]))
+		if trans.LookAround() != 0 {
+			trans = d.states[state].checkTransition(trans, input, pos)
 		}
 		if trans.IsDead() {
 			return false
 		}
-
 		state = trans.NextState()
-
-		if d.isMatchState(state) {
-			return true
-		}
 	}
-
-	return d.isMatchState(state)
 }
 
 // getTransition retrieves the transition for the given state and byte class.
 func (d *DFA) getTransition(state StateID, class byte) Transition {
 	idx := (int(state) << d.stride2) + int(class)
-	if idx >= len(d.table) {
-		return NewTransition(DeadState, false, 0)
+	if uint(idx) >= uint(len(d.table)) {
+		return 0
 	}
 	return d.table[idx]
 }
 
-// isMatchState returns true if the given state is a match state.
+// isMatchState reports whether the state has a potentially accepting path.
 func (d *DFA) isMatchState(state StateID) bool {
-	if int(state) >= len(d.matchStates) {
-		return false
-	}
-	return d.matchStates[state]
+	return uint(state) < uint(len(d.states)) && d.states[state].match
 }
 
 // getMatchSlots returns the slot mask to apply when reaching the given match state.
-// These slots represent capture END positions.
 func (d *DFA) getMatchSlots(state StateID) uint32 {
-	if int(state) >= len(d.matchSlots) {
+	if uint(state) >= uint(len(d.states)) {
 		return 0
 	}
-	return d.matchSlots[state]
+	return d.states[state].matchSlots
 }
 
 // nextPowerOf2 returns the next power of 2 >= n.

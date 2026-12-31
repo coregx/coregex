@@ -70,7 +70,7 @@ func TestCacheSlots(t *testing.T) {
 	}
 }
 
-// TestIsMatchStateOutOfBounds tests isMatchState with state IDs beyond matchStates slice.
+// TestIsMatchStateOutOfBounds tests isMatchState with state IDs beyond the state table.
 func TestIsMatchStateOutOfBounds(t *testing.T) {
 	n := compileAnchored(t, `abc`)
 	dfa, err := Build(n)
@@ -78,19 +78,19 @@ func TestIsMatchStateOutOfBounds(t *testing.T) {
 		t.Fatalf("Build failed: %v", err)
 	}
 
-	// State ID beyond the matchStates slice should return false
-	outOfBounds := StateID(len(dfa.matchStates) + 100)
+	// State ID beyond the state table should return false
+	outOfBounds := StateID(len(dfa.states) + 100)
 	if dfa.isMatchState(outOfBounds) {
 		t.Error("isMatchState should return false for out-of-bounds state ID")
 	}
 
-	// DeadState (very large) should return false
+	// DeadState should return false
 	if dfa.isMatchState(DeadState) {
 		t.Error("isMatchState should return false for DeadState")
 	}
 }
 
-// TestGetMatchSlotsOutOfBounds tests getMatchSlots with state IDs beyond matchSlots slice.
+// TestGetMatchSlotsOutOfBounds tests getMatchSlots with state IDs beyond the state table.
 func TestGetMatchSlotsOutOfBounds(t *testing.T) {
 	n := compileAnchored(t, `(abc)`)
 	dfa, err := Build(n)
@@ -99,13 +99,13 @@ func TestGetMatchSlotsOutOfBounds(t *testing.T) {
 	}
 
 	// Out-of-bounds state ID should return 0
-	outOfBounds := StateID(len(dfa.matchSlots) + 100)
+	outOfBounds := StateID(len(dfa.states) + 100)
 	mask := dfa.getMatchSlots(outOfBounds)
 	if mask != 0 {
 		t.Errorf("getMatchSlots for out-of-bounds = %d, want 0", mask)
 	}
 
-	// DeadState (very large) should return 0
+	// DeadState should return 0
 	mask = dfa.getMatchSlots(DeadState)
 	if mask != 0 {
 		t.Errorf("getMatchSlots for DeadState = %d, want 0", mask)
@@ -127,18 +127,13 @@ func TestGetMatchSlotsValidState(t *testing.T) {
 		t.Fatal("expected match for 'abc'")
 	}
 
-	// At least one match state should have a non-zero slot mask
-	foundNonZero := false
-	for i := 0; i < len(dfa.matchStates); i++ {
-		if dfa.matchStates[i] {
-			mask := dfa.getMatchSlots(StateID(i))
-			if mask != 0 {
-				foundNonZero = true
-			}
+	// The only accepting path closes group 1 (slot 3).
+	for i := range dfa.states {
+		state := StateID(i)
+		if dfa.isMatchState(state) && dfa.getMatchSlots(state) != 1<<3 {
+			t.Errorf("state %d: want only the closing slot for group 1", state)
 		}
 	}
-	// It's acceptable for match slots to be 0 if all captures are set via transitions
-	_ = foundNonZero
 }
 
 // TestIsOnePassUnanchored tests IsOnePass with unanchored patterns (should fail).

@@ -248,7 +248,9 @@ func (c *Compiler) compileLiteral(re *syntax.Regexp) (start, end StateID, err er
 
 	for _, r := range runes {
 		switch {
-		case r == '\uFFFD' && !foldCase:
+		case r == '\uFFFD':
+			// RuneError has no case variants. Even under (?i), it also
+			// matches a single invalid UTF-8 byte.
 			nextState, err := c.compileRuneFFFD(prev, &first)
 			if err != nil {
 				return InvalidState, InvalidState, err
