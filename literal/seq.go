@@ -240,7 +240,7 @@ func (s *Seq) Clone() *Seq {
 		}
 	}
 
-	return &Seq{literals: cloned}
+	return &Seq{literals: cloned, partialCoverage: s.partialCoverage}
 }
 
 // Minimize removes redundant literals from the sequence.
@@ -435,13 +435,32 @@ func (s *Seq) CrossForward(other *Seq) {
 		return
 	}
 
-	result := make([]Literal, 0, len(s.literals)*len(other.literals))
+	// Compute capacity safely without signed integer multiplication overflow on 32-bit platforms.
+	maxInt := int(^uint(0) >> 1)
+	exactCount := 0
+	for _, left := range s.literals {
+		if left.Complete {
+			exactCount++
+		}
+	}
+	inexactCount := len(s.literals) - exactCount
+	otherLen := len(other.literals)
+	initCap := inexactCount
+	if exactCount > 0 && otherLen <= (maxInt-initCap)/exactCount {
+		initCap += exactCount * otherLen
+	} else {
+		initCap = len(s.literals)
+	}
+
+	result := make([]Literal, 0, initCap)
+	extended := false
 	for _, left := range s.literals {
 		if !left.Complete {
 			// Inexact literal: keep as-is, cannot extend further
 			result = append(result, left)
 			continue
 		}
+		extended = true
 		for _, right := range other.literals {
 			combined := make([]byte, len(left.Bytes)+len(right.Bytes))
 			copy(combined, left.Bytes)
@@ -453,6 +472,9 @@ func (s *Seq) CrossForward(other *Seq) {
 		}
 	}
 	s.literals = result
+	if extended && other.partialCoverage {
+		s.partialCoverage = true
+	}
 }
 
 // KeepFirstBytes truncates all literals to at most n bytes.

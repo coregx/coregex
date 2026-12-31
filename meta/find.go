@@ -209,16 +209,8 @@ func (e *Engine) findDFA(haystack []byte) *Match {
 		return nil
 	}
 
-	// DFA found match ending at endPos - use reverse search to find start
-	// This is O(m) where m = match length, not O(n)
-	// For patterns without prefilter, estimate start position
-	// and search from there
-	estimatedStart := 0
-	if endPos > 100 {
-		// For long haystacks, start search closer to the match end
-		estimatedStart = endPos - 100
-	}
-	start, end, matched := e.skipPikeVM(state).SearchAt(haystack, estimatedStart)
+	// DFA found match ending at endPos - use NFA from start to find exact leftmost bounds.
+	start, end, matched := e.skipPikeVM(state).SearchAt(haystack, 0)
 	if !matched {
 		return nil
 	}
@@ -272,13 +264,8 @@ func (e *Engine) findAdaptive(haystack []byte) *Match {
 		state := e.getSearchState()
 		endPos := e.dfa.Find(state.dfaCache, haystack)
 		if endPos != -1 {
-			// DFA succeeded - get exact match bounds from NFA
-			// Use estimated start position for O(m) search instead of O(n)
-			estimatedStart := 0
-			if endPos > 100 {
-				estimatedStart = endPos - 100
-			}
-			start, end, matched := e.skipPikeVM(state).SearchAt(haystack, estimatedStart)
+			// DFA confirmed a match exists - use NFA from start to get exact leftmost bounds.
+			start, end, matched := e.skipPikeVM(state).SearchAt(haystack, 0)
 			e.putSearchState(state)
 			if !matched {
 				return nil

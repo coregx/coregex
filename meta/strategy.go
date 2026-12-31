@@ -888,6 +888,178 @@ func hasDotStarPrefix(re *syntax.Regexp) bool {
 		first.Sub[0].Op == syntax.OpAnyCharNotNL
 }
 
+// canSkipReverseVerifyForDotStar reports whether ReverseSuffix/ReverseSuffixSet
+// may skip reverse DFA verification and infer match start as line start.
+//
+// This fast path is sound ONLY when the entire pattern has the exact form
+// `.*<suffix>` where:
+//   - The pattern has a non-dotall `.*` prefix (hasDotStarPrefix)
+//   - No anchor assertions are present
+//   - Everything after the leading `.*` is captured COMPLETELY and without
+//     truncation or branch omission by the suffix prefilter
+//   - For single-literal ReverseSuffix (singleLiteral == true), the remaining
+//     AST represents exactly one complete literal (otherwise LCS is only a
+//     common tail, e.g. `.*(foo|bar)txt`, and skipping verification would
+//     falsely match `"zztxt"`)
+//   - None of the suffix literals contain '\n' (line-boundary fast path assumes
+//     the suffix lies within a single line)
+func canSkipReverseVerifyForDotStar(
+	re *syntax.Regexp,
+	extractor *literal.Extractor,
+	suffixLiterals *literal.Seq,
+	singleLiteral bool,
+) bool {
+	if !isUsableLiteralSeq(suffixLiterals) || re == nil {
+		return false
+	}
+	if !hasDotStarPrefix(re) || hasAnchorAssertions(re) {
+		return false
+	}
+
+	// Unwrap outer captures to inspect the OpConcat after leading .*
+	cur := re
+	for cur.Op == syntax.OpCapture && len(cur.Sub) > 0 {
+		cur = cur.Sub[0]
+	}
+	if cur.Op != syntax.OpConcat || len(cur.Sub) < 2 {
+		return false
+	}
+	// Reject non-greedy .*?: matchStartZero scans to the LAST suffix on the line.
+	first := cur.Sub[0]
+	for first.Op == syntax.OpCapture && len(first.Sub) > 0 {
+		first = first.Sub[0]
+	}
+	if first.Flags&syntax.NonGreedy != 0 {
+		return false
+	}
+
+	var rest *syntax.Regexp
+	if len(cur.Sub) == 2 {
+		rest = cur.Sub[1]
+	} else {
+		rest = &syntax.Regexp{
+			Op:    syntax.OpConcat,
+			Flags: cur.Flags,
+			Sub:   cur.Sub[1:],
+		}
+	}
+
+	restSuffix := extractor.ExtractSuffixes(rest)
+	if !isUsableLiteralSeq(restSuffix) || !restSuffix.AllComplete() {
+		return false
+	}
+	if singleLiteral && restSuffix.Len() != 1 {
+		return false
+	}
+	for i := 0; i < restSuffix.Len(); i++ {
+		for _, b := range restSuffix.Get(i).Bytes {
+			if b == '\n' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isAlwaysLineStartAnchored reports whether every match of re must begin with
+// a multiline line-start anchor ((?m)^ / OpBeginLine).
+// Unlike hasMultilineLineAnchor, this rejects mixed alternations like `(?m)^foo|bar`
+// where an unanchored branch does not require a line start.
+func isAlwaysLineStartAnchored(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	switch re.Op {
+	case syntax.OpBeginLine:
+		return true
+	case syntax.OpCapture:
+		return len(re.Sub) > 0 && isAlwaysLineStartAnchored(re.Sub[0])
+	case syntax.OpConcat:
+		return len(re.Sub) > 0 && isAlwaysLineStartAnchored(re.Sub[0])
+	case syntax.OpAlternate:
+		if len(re.Sub) == 0 {
+			return false
+		}
+		for _, sub := range re.Sub {
+			if !isAlwaysLineStartAnchored(sub) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// isExactMultilinePrefixDotStarSuffix reports whether re has the exact form
+// `(?m)^<exactLiteralPrefix>.*<exactLiteralSuffix>` with greedy non-dotall `.*`,
+// no extra anchors, and no unverified middle expressions. Only in this exact case
+// is MultilineReverseSuffixSearcher's prefix-only shortcut sound without DFA verification.
+func isExactMultilinePrefixDotStarSuffix(re *syntax.Regexp, extractor *literal.Extractor) bool {
+	if re == nil || hasNonLineAnchors(re) {
+		return false
+	}
+	cur := unwrapCaptures(re)
+	if cur.Op != syntax.OpConcat || len(cur.Sub) < 3 || cur.Sub[0].Op != syntax.OpBeginLine {
+		return false
+	}
+	starIdx := findSingleGreedyDotStarNotNL(cur.Sub[1:])
+	if starIdx < 1 || starIdx >= len(cur.Sub)-2 {
+		return false
+	}
+	starIdx++ // offset for cur.Sub[1:]
+	prefAST := concatSliceAST(cur.Sub[1:starIdx], cur.Flags)
+	sufAST := concatSliceAST(cur.Sub[starIdx+1:], cur.Flags)
+	return isSingleCompleteLineLiteral(extractor.ExtractPrefixes(prefAST)) &&
+		isSingleCompleteLineLiteral(extractor.ExtractSuffixes(sufAST))
+}
+
+// findSingleGreedyDotStarNotNL finds the index of the sole greedy non-dotall .*
+// in subs, returning -1 if there are none, more than one, or any anchor assertion.
+func findSingleGreedyDotStarNotNL(subs []*syntax.Regexp) int {
+	starIdx := -1
+	for i, elem := range subs {
+		if hasAnchorAssertions(elem) {
+			return -1
+		}
+		sub := unwrapCaptures(elem)
+		if sub.Op == syntax.OpStar && sub.Flags&syntax.NonGreedy == 0 &&
+			len(sub.Sub) == 1 && sub.Sub[0].Op == syntax.OpAnyCharNotNL {
+			if starIdx != -1 {
+				return -1
+			}
+			starIdx = i
+		}
+	}
+	return starIdx
+}
+
+func isSingleCompleteLineLiteral(seq *literal.Seq) bool {
+	return isUsableLiteralSeq(seq) && seq.AllComplete() && seq.Len() == 1 &&
+		!containsNewlineByte(seq.Get(0).Bytes)
+}
+
+func concatSliceAST(subs []*syntax.Regexp, flags syntax.Flags) *syntax.Regexp {
+	if len(subs) == 1 {
+		return subs[0]
+	}
+	return &syntax.Regexp{Op: syntax.OpConcat, Flags: flags, Sub: subs}
+}
+
+func containsNewlineByte(b []byte) bool {
+	for _, c := range b {
+		if c == '\n' {
+			return true
+		}
+	}
+	return false
+}
+
+// isUsableLiteralSeq reports whether seq is non-empty and covers all pattern branches.
+func isUsableLiteralSeq(seq *literal.Seq) bool {
+	return seq != nil && !seq.IsEmpty() && !seq.IsPartialCoverage()
+}
+
 // isWildcardSubexpression checks if a subexpression acts as a "wildcard" that can
 // consume variable-length input. Used by isSafeForReverseSuffix to identify patterns
 // suitable for reverse suffix search.
@@ -948,11 +1120,11 @@ func isSafeForReverseSuffix(re *syntax.Regexp) bool {
 		// 1. Reverse NFA mixed-edge bug — fixed in v0.12.9 (fillMixedState)
 		// 2. Find() rightmost semantics — fixed: non-matchStartZero uses
 		//    bytes.Index (leftmost) instead of LastIndex (rightmost)
-		// Check for internal anchors (^ or $ not at expected positions)
-		for i := 1; i < len(re.Sub)-1; i++ {
-			if containsAnchor(re.Sub[i]) {
-				return false // Internal anchor - not safe
-			}
+		// Reject line/text anchors anywhere in the pattern (including inside the
+		// final capture/suffix): reverse NFA construction erases StateLook assertions.
+		// Word boundaries are rejected separately by selectReverseStrategy.
+		if containsAnchor(re) {
+			return false
 		}
 		return true
 
@@ -1107,7 +1279,7 @@ func containsWildcard(re *syntax.Regexp) bool {
 //   - Patterns with internal line anchors
 //   - Patterns where reverse search semantics differ
 func isSafeForMultilineReverseSuffix(re *syntax.Regexp) bool {
-	if !isMultilineLineAnchored(re) {
+	if !isMultilineLineAnchored(re) || containsDotallAnyChar(re) {
 		return false
 	}
 
@@ -1144,6 +1316,23 @@ func isSafeForMultilineReverseSuffix(re *syntax.Regexp) bool {
 	default:
 		return false
 	}
+}
+
+// containsDotallAnyChar reports whether re contains (?s). (OpAnyChar), which
+// can cross newlines and is incompatible with line-scoped MultilineReverseSuffix.
+func containsDotallAnyChar(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	if re.Op == syntax.OpAnyChar {
+		return true
+	}
+	for _, sub := range re.Sub {
+		if containsDotallAnyChar(sub) {
+			return true
+		}
+	}
+	return false
 }
 
 // isWildcardOp checks if the op is a wildcard pattern (.*, .+, or [charclass]+)
@@ -1214,7 +1403,7 @@ func isSafeForReverseInner(re *syntax.Regexp) bool {
 // This handles patterns like `.*\.(txt|log|md)` where LCS is empty but individual suffixes are useful.
 // Returns true if ReverseSuffixSet strategy should be used.
 func shouldUseReverseSuffixSet(prefixLiterals, suffixLiterals *literal.Seq) bool {
-	if suffixLiterals == nil || suffixLiterals.IsEmpty() {
+	if suffixLiterals == nil || suffixLiterals.IsEmpty() || suffixLiterals.IsPartialCoverage() {
 		return false
 	}
 
@@ -1226,7 +1415,8 @@ func shouldUseReverseSuffixSet(prefixLiterals, suffixLiterals *literal.Seq) bool
 	// For suffix patterns like `.*\.(txt|log|md)`:
 	// - PREFIX literals = [] or [""] (due to .*)
 	// - SUFFIX literals = [".txt", ".log", ".md"]
-	if prefixLiterals != nil && !prefixLiterals.IsEmpty() && prefixLiterals.AllComplete() {
+	if prefixLiterals != nil && !prefixLiterals.IsEmpty() &&
+		!prefixLiterals.IsPartialCoverage() && prefixLiterals.AllComplete() {
 		if prefixLiterals.Len() == suffixLiterals.Len() {
 			return false // Exact alternation - use UseTeddy instead
 		}
@@ -1259,7 +1449,7 @@ func shouldUseReverseSuffixSet(prefixLiterals, suffixLiterals *literal.Seq) bool
 //   - Prefix literals are too short for effective prefiltering
 //   - Only Aho-Corasick would be built (not considered fast enough to gate reverse)
 func hasFastPrefixPrefilter(literals *literal.Seq, config Config) bool {
-	if literals == nil || literals.IsEmpty() {
+	if literals == nil || literals.IsEmpty() || literals.IsPartialCoverage() {
 		return false
 	}
 	// Good LCP means a single-literal prefilter (Memchr or Memmem) which is always fast
@@ -1315,7 +1505,7 @@ func selectReverseStrategy(n *nfa.NFA, re *syntax.Regexp, literals *literal.Seq,
 	// This check MUST come BEFORE the prefix literal check!
 	if isSafeForMultilineReverseSuffix(re) {
 		suffixLiterals := extractor.ExtractSuffixes(re)
-		if suffixLiterals != nil && !suffixLiterals.IsEmpty() {
+		if isUsableLiteralSeq(suffixLiterals) {
 			lcs := suffixLiterals.LongestCommonSuffix()
 			if len(lcs) >= config.MinLiteralLen {
 				return UseMultilineReverseSuffix
@@ -1345,7 +1535,7 @@ func selectReverseStrategy(n *nfa.NFA, re *syntax.Regexp, literals *literal.Seq,
 	// No good/fast prefix - check suffix and inner literals
 	// Check suffix literals (for patterns like `.*\.txt`)
 	suffixLiterals := extractor.ExtractSuffixes(re)
-	if suffixLiterals != nil && !suffixLiterals.IsEmpty() {
+	if isUsableLiteralSeq(suffixLiterals) {
 		lcs := suffixLiterals.LongestCommonSuffix()
 		if len(lcs) >= config.MinLiteralLen {
 			// Use whitelist approach: only enable ReverseSuffix for patterns
@@ -1453,7 +1643,7 @@ type literalAnalysis struct {
 // Returns 0 if no literal-based strategy is suitable.
 // This is a helper function to reduce cyclomatic complexity in SelectStrategy.
 func selectLiteralStrategy(literals *literal.Seq, litAnalysis literalAnalysis) Strategy {
-	if literals == nil {
+	if literals == nil || literals.IsPartialCoverage() {
 		return 0
 	}
 
@@ -1474,7 +1664,9 @@ func selectLiteralStrategy(literals *literal.Seq, litAnalysis literalAnalysis) S
 	// Patterns with >32 literals exceed Teddy's capacity but Aho-Corasick handles
 	// thousands of patterns with O(n) matching time.
 	// Speedup: 50-500x by using dense array transitions (~1.6 GB/s throughput).
-	if litAnalysis.hasAhoCorasickLiterals && literals.AllComplete() {
+	// Aho-Corasick runs directly on the raw automaton without anchor wrappers,
+	// so it cannot be used when the pattern contains any anchor assertions.
+	if litAnalysis.hasAhoCorasickLiterals && literals.AllComplete() && !litAnalysis.hasAnchors {
 		return UseAhoCorasick
 	}
 
@@ -1568,7 +1760,7 @@ func canMatchEmpty(re *syntax.Regexp) bool {
 func analyzeLiterals(literals *literal.Seq, config Config) literalAnalysis {
 	result := literalAnalysis{}
 
-	if literals == nil || literals.IsEmpty() {
+	if literals == nil || literals.IsEmpty() || literals.IsPartialCoverage() {
 		return result
 	}
 
@@ -1762,7 +1954,8 @@ func SelectStrategy(n *nfa.NFA, re *syntax.Regexp, literals *literal.Seq, config
 	nfaSize := n.States()
 	litAnalysis := analyzeLiterals(literals, config)
 	litAnalysis.hasAnchors = hasAnchorAssertions(re)
-	litAnalysis.hasNonLineAnchors = litAnalysis.hasAnchors && hasNonLineAnchors(re)
+	litAnalysis.hasNonLineAnchors = litAnalysis.hasAnchors &&
+		(hasNonLineAnchors(re) || !isAlwaysLineStartAnchored(re))
 
 	// Check for simple char_class+ patterns (HIGHEST priority for character class patterns)
 	// Patterns like [\w]+, [a-z]+, \d+ use CharClassSearcher: 14-17x faster than BoundedBacktracker

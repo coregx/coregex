@@ -194,9 +194,9 @@ func buildReverseDFA(
 ) strategyEngines {
 	// Reverse NFA construction turns StateLook assertions into epsilon edges.
 	// A reverse start search is exact only when the reverse NFA does not drop an
-	// assertion that constrains the match (word boundaries, the invalid-UTF-8
-	// guard); leave reverseDFA nil so callers take their exact forward/PikeVM paths.
-	if hasWordBoundary(re) || hasUnsafeLookInvalidUTF8AllowCoveringClass(re) {
+	// assertion that constrains the match (word boundaries, multiline line anchors,
+	// or the invalid-UTF-8 guard); leave reverseDFA nil so callers take exact paths.
+	if hasWordBoundary(re) || hasMultilineLineAnchor(re) || hasUnsafeLookInvalidUTF8AllowCoveringClass(re) {
 		return result
 	}
 
@@ -256,7 +256,8 @@ func buildReverseSearchers(
 
 	case UseReverseSuffix:
 		suffixLiterals := extractor.ExtractSuffixes(re)
-		searcher, err := NewReverseSuffixSearcher(nfaEngine, suffixLiterals, dfaConfig, hasDotStarPrefix(re))
+		matchStartZero := canSkipReverseVerifyForDotStar(re, extractor, suffixLiterals, true)
+		searcher, err := NewReverseSuffixSearcher(nfaEngine, suffixLiterals, dfaConfig, matchStartZero)
 		if err != nil {
 			result.finalStrategy = UseDFA
 		} else {
@@ -265,7 +266,8 @@ func buildReverseSearchers(
 
 	case UseReverseSuffixSet:
 		suffixLiterals := extractor.ExtractSuffixes(re)
-		searcher, err := NewReverseSuffixSetSearcher(nfaEngine, suffixLiterals, dfaConfig, hasDotStarPrefix(re))
+		matchStartZero := canSkipReverseVerifyForDotStar(re, extractor, suffixLiterals, false)
+		searcher, err := NewReverseSuffixSetSearcher(nfaEngine, suffixLiterals, dfaConfig, matchStartZero)
 		if err != nil {
 			result.finalStrategy = UseBoth
 		} else {
@@ -293,10 +295,12 @@ func buildReverseSearchers(
 			// Fallback to regular ReverseSuffix or DFA
 			result.finalStrategy = UseDFA
 		} else {
-			// Issue #99: Extract prefix literals for fast path verification
-			// For patterns like (?m)^/.*\.php, prefix is "/" - enables O(1) verification
-			prefixLiterals := extractor.ExtractPrefixes(re)
-			searcher.SetPrefixLiterals(prefixLiterals)
+			// Issue #99: Enable O(1) prefix-only verification ONLY when the
+			// pattern has exact `(?m)^<exactPrefix>.*<exactSuffix>` shape.
+			if isExactMultilinePrefixDotStarSuffix(re, extractor) {
+				prefixLiterals := extractor.ExtractPrefixes(re)
+				searcher.SetPrefixLiterals(prefixLiterals)
+			}
 			result.multilineReverseSuffixSearcher = searcher
 		}
 	}
@@ -546,7 +550,7 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 			MaxClassSize:  10,
 		})
 		suffixLiterals := suffixExtractor.ExtractSuffixes(re)
-		if suffixLiterals != nil && !suffixLiterals.IsEmpty() {
+		if isUsableLiteralSeq(suffixLiterals) {
 			lcs := suffixLiterals.LongestCommonSuffix()
 			if len(lcs) >= config.MinLiteralLen {
 				anchoredSuffix = lcs
@@ -647,18 +651,16 @@ func adjustForAnchors(pf prefilter.Prefilter, strategy Strategy, re *syntax.Rege
 		return pf, strategy
 	}
 
-	hasMultilineAnchor := hasMultilineLineAnchor(re)
-
 	if pf != nil && pf.IsComplete() {
-		if hasMultilineAnchor && !hasNonLineAnchors(re) {
-			// (?m)^ with complete literals and NO other anchors (\b, $):
+		if isAlwaysLineStartAnchored(re) && !hasNonLineAnchors(re) {
+			// (?m)^ on EVERY branch with complete literals and NO other anchors:
 			// Use line-anchor wrapper — O(1) line-start check per candidate.
 			// This keeps IsComplete()=true so Teddy can return matches directly
 			// without expensive NFA verification.
 			pf = prefilter.WrapLineAnchor(pf)
 		} else {
-			// Other anchors (\b, $) or mixed anchors:
-			// Mark incomplete — engine must verify with NFA/DFA.
+			// Other anchors (\b, $), mixed anchored/unanchored alternations,
+			// or non-line anchors: mark incomplete so the engine verifies.
 			pf = prefilter.WrapIncomplete(pf)
 		}
 	}
