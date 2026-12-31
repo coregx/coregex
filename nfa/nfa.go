@@ -430,6 +430,76 @@ func (n *NFA) ByteClasses() *ByteClasses {
 	return &n.byteClasses
 }
 
+// MatchesEmpty reports whether the NFA matches an empty input (len == 0)
+// starting at position 0.
+//
+// This performs a lightweight iterative epsilon-closure traversal from
+// StartAnchored without allocating a PikeVM. For NFAs with at most 256 states
+// it is zero-allocation (stack-backed visited bitset and worklist).
+func (n *NFA) MatchesEmpty() bool {
+	if n == nil || len(n.states) == 0 {
+		return false
+	}
+	start := n.startAnchored
+	if start == InvalidState || uint64(start) >= uint64(len(n.states)) {
+		return false
+	}
+
+	var stackVisited [4]uint64
+	var visited []uint64
+	numStates := len(n.states)
+	if numStates <= len(stackVisited)*64 {
+		visited = stackVisited[:]
+	} else {
+		visited = make([]uint64, (numStates+63)/64)
+	}
+
+	// Each state is marked visited before pushing, so an NFA with <=256 states
+	// pushes at most 256 entries and stays 100% stack-allocated.
+	var stackBuf [256]StateID
+	stack := append(stackBuf[:0], start)
+	visited[start/64] |= 1 << (start % 64)
+
+	push := func(next StateID) {
+		if next == InvalidState || uint64(next) >= uint64(numStates) {
+			return
+		}
+		word := next / 64
+		bit := uint64(1) << (next % 64)
+		if visited[word]&bit != 0 {
+			return
+		}
+		visited[word] |= bit
+		stack = append(stack, next)
+	}
+
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+
+		state := &n.states[id]
+		switch state.kind {
+		case StateMatch:
+			return true
+		case StateEpsilon:
+			push(state.next)
+		case StateCapture:
+			push(state.next)
+		case StateSplit:
+			push(state.left)
+			push(state.right)
+		case StateLook:
+			if checkLookAssertion(state.look, nil, 0) {
+				push(state.next)
+			}
+		case StateByteRange, StateSparse, StateRuneAny, StateRuneAnyNotNL, StateFail:
+			// Consuming or dead states cannot match empty input.
+		}
+	}
+
+	return false
+}
+
 // Iter returns an iterator over all states in the NFA
 func (n *NFA) Iter() *StateIter {
 	return &StateIter{
