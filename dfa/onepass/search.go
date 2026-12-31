@@ -115,3 +115,74 @@ func (d *DFA) SearchAt(input []byte, start int, cache *Cache) []int {
 
 	return slots
 }
+
+// SearchPrefix performs an anchored greedy prefix search starting at input[0].
+// Unlike Search (which only succeeds when the match reaches len(input) unless
+// matchWins is set), SearchPrefix also returns a completed match when the
+// current state is already a match state and the next input byte transitions
+// to a dead state.
+//
+// Returns:
+//   - (slots, true): confirmed leftmost-first match
+//   - (nil, true): confirmed non-match (no match state was ever visited)
+//   - (nil, false): inconclusive — an earlier match state was passed before a
+//     greedy continuation failed; caller must fall back to PikeVM
+//
+// Callers must only use SearchPrefix when d.PrefixSafe() is true and the
+// pattern has no look assertions other than a leading start-of-text anchor.
+func (d *DFA) SearchPrefix(input []byte, cache *Cache) ([]int, bool) {
+	cache.Reset()
+
+	if len(cache.slots) >= 2 {
+		cache.slots[0] = 0
+	}
+
+	state := d.startState
+	pos := 0
+	sawMatch := false
+
+	for pos < len(input) {
+		if d.isMatchState(state) {
+			sawMatch = true
+		}
+
+		b := input[pos]
+		class := d.classes.Get(b)
+		trans := d.getTransition(state, class)
+
+		if trans.IsDead() || (trans.NeedsInvalidUTF8Check() && !nfa.IsInvalidUTF8Position(input, pos)) {
+			if d.isMatchState(state) {
+				applyMatchSlots(cache.slots, d.getMatchSlots(state), pos)
+				if len(cache.slots) >= 2 {
+					cache.slots[1] = pos
+				}
+				return cache.slots, true
+			}
+			return nil, !sawMatch
+		}
+
+		trans.UpdateSlots(cache.slots, pos)
+		pos++
+		nextState := trans.NextState()
+
+		if trans.IsMatchWins() && d.isMatchState(nextState) {
+			applyMatchSlots(cache.slots, d.getMatchSlots(nextState), pos)
+			if len(cache.slots) >= 2 {
+				cache.slots[1] = pos
+			}
+			return cache.slots, true
+		}
+
+		state = nextState
+	}
+
+	if d.isMatchState(state) {
+		applyMatchSlots(cache.slots, d.getMatchSlots(state), len(input))
+		if len(cache.slots) >= 2 {
+			cache.slots[1] = len(input)
+		}
+		return cache.slots, true
+	}
+
+	return nil, !sawMatch
+}

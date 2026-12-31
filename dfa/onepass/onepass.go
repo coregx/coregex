@@ -90,6 +90,11 @@ type DFA struct {
 
 	// State count
 	stateCount int
+
+	// hasMatchBeforeTrans is true if any state's leftmost-first epsilon closure
+	// encounters a match state before an outgoing byte transition (e.g.,
+	// non-greedy quantifiers or empty-first alternations like ^(x(?:|y))).
+	hasMatchBeforeTrans bool
 }
 
 // Cache holds per-search state for capture groups.
@@ -102,8 +107,12 @@ type Cache struct {
 }
 
 // NewCache creates a new cache for the given number of capture groups.
-// numCaptures includes group 0 (entire match).
+// numCaptures includes group 0 (entire match); at least 1 group is allocated
+// so group 0 slots are always available even for zero-capture builder NFAs.
 func NewCache(numCaptures int) *Cache {
+	if numCaptures < 1 {
+		numCaptures = 1
+	}
 	return &Cache{
 		slots: make([]int, numCaptures*2),
 	}
@@ -126,6 +135,14 @@ func (c *Cache) Slots() []int {
 // This includes group 0 (entire match) plus explicit capture groups.
 func (d *DFA) NumCaptures() int {
 	return d.numCaptures
+}
+
+// PrefixSafe reports whether every state's outgoing byte transitions have
+// strictly higher leftmost-first priority than matching at that state.
+// When true, SearchPrefix is sound for greedy leftmost-first prefix matching
+// (assuming the pattern has no look assertions erased by one-pass compilation).
+func (d *DFA) PrefixSafe() bool {
+	return !d.hasMatchBeforeTrans
 }
 
 // IsMatch returns true if the input matches (anchored).

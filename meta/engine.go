@@ -157,6 +157,13 @@ type Engine struct {
 	// same digit run produce the same result, so the inner loop can skip
 	// the entire run instead of trying each digit.
 	digitRunSkipSafe bool
+
+	// Submatch fast-path eligibility flags computed once at compile time.
+	captureBT            *nfa.BoundedBacktracker // Lightweight bounded backtracker for capture extraction (256 KiB visited budget)
+	onePassAtZeroSafe    bool                    // OnePass SearchPrefix safe at pos 0 (no non-leading anchors, greedy, non-nullable)
+	onePassSpanSafe      bool                    // OnePass Search safe on exact Phase-1 [start, end] span (no anchors, greedy, non-nullable)
+	exactLiteralSubmatch bool                    // Complete fixed-length prefilter with no anchors; exact match bounds without PikeVM
+	skipPikeVMSafe       bool                    // Prefilter covers every match and can be used as PikeVM/backtracker skip-ahead
 }
 
 // Stats tracks execution statistics for performance analysis.

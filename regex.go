@@ -43,6 +43,7 @@ package coregex
 import (
 	"io"
 	"iter"
+	"math"
 	"regexp/syntax"
 	"strings"
 	"unicode"
@@ -639,11 +640,20 @@ func (r *Regex) SubexpIndex(name string) int {
 //	// match[2] = "example"
 //	// match[3] = "com"
 func (r *Regex) FindSubmatch(b []byte) [][]byte {
-	match := r.engine.FindSubmatch(b)
-	if match == nil {
+	var buf [32]int
+	slots := r.engine.FindSubmatchIndexInto(b, buf[:0])
+	if slots == nil {
 		return nil
 	}
-	return match.AllGroups()
+	numGroups := len(slots) / 2
+	result := make([][]byte, numGroups)
+	for i := 0; i < numGroups; i++ {
+		lo, hi := slots[i*2], slots[i*2+1]
+		if lo >= 0 && hi >= lo && hi <= len(b) {
+			result[i] = b[lo:hi:hi]
+		}
+	}
+	return result
 }
 
 // FindStringSubmatch returns a slice of strings holding the text of the leftmost
@@ -656,11 +666,20 @@ func (r *Regex) FindSubmatch(b []byte) [][]byte {
 //	// match[0] = "user@example.com"
 //	// match[1] = "user"
 func (r *Regex) FindStringSubmatch(s string) []string {
-	match := r.engine.FindSubmatch(stringToBytes(s))
-	if match == nil {
+	var buf [32]int
+	slots := r.engine.FindSubmatchIndexInto(stringToBytes(s), buf[:0])
+	if slots == nil {
 		return nil
 	}
-	return match.AllGroupStrings()
+	numGroups := len(slots) / 2
+	result := make([]string, numGroups)
+	for i := 0; i < numGroups; i++ {
+		lo, hi := slots[i*2], slots[i*2+1]
+		if lo >= 0 && hi >= lo && hi <= len(s) {
+			result[i] = s[lo:hi]
+		}
+	}
+	return result
 }
 
 // FindSubmatchIndex returns a slice holding the index pairs for the leftmost
@@ -677,24 +696,7 @@ func (r *Regex) FindStringSubmatch(s string) []string {
 //	// idx[0:2] = indices for entire match
 //	// idx[2:4] = indices for first capture group
 func (r *Regex) FindSubmatchIndex(b []byte) []int {
-	match := r.engine.FindSubmatch(b)
-	if match == nil {
-		return nil
-	}
-
-	numGroups := match.NumCaptures()
-	result := make([]int, numGroups*2)
-	for i := 0; i < numGroups; i++ {
-		idx := match.GroupIndex(i)
-		if len(idx) >= 2 {
-			result[i*2] = idx[0]
-			result[i*2+1] = idx[1]
-		} else {
-			result[i*2] = -1
-			result[i*2+1] = -1
-		}
-	}
-	return result
+	return r.engine.FindSubmatchIndexInto(b, nil)
 }
 
 // FindStringSubmatchIndex returns the index pairs for the leftmost match
@@ -860,13 +862,19 @@ func (r *Regex) ReplaceAllLiteral(src, repl []byte) []byte {
 	}
 
 	if !matched {
-		// No matches: return a copy of src (stdlib compatibility)
+		// No matches: return a copy of src (nil for empty/nil src, matching Go stdlib)
+		if len(src) == 0 {
+			return nil
+		}
 		out := make([]byte, len(src))
 		copy(out, src)
 		return out
 	}
 
 	result = append(result, src[lastEnd:]...)
+	if len(result) == 0 {
+		return nil
+	}
 	return result
 }
 
@@ -970,7 +978,10 @@ func (r *Regex) ExpandString(dst []byte, template string, src string, match []in
 // $$ is replaced with a literal $. Unrecognized $ sequences are left as-is.
 // This matches Go stdlib regexp.Regexp.expand behavior.
 func (r *Regex) expand(dst []byte, template []byte, src []byte, match []int) []byte {
-	tmpl := string(template)
+	return r.expandWithNames(dst, string(template), src, match, nil)
+}
+
+func (r *Regex) expandWithNames(dst []byte, tmpl string, src []byte, match []int, names []string) []byte {
 	for tmpl != "" {
 		before, after, ok := strings.Cut(tmpl, "$")
 		if !ok {
@@ -993,16 +1004,23 @@ func (r *Regex) expand(dst []byte, template []byte, src []byte, match []int) []b
 			if 2*num+1 < len(match) && match[2*num] >= 0 {
 				dst = append(dst, src[match[2*num]:match[2*num+1]]...)
 			}
-		} else {
-			for i, namei := range r.SubexpNames() {
-				if name == namei && 2*i+1 < len(match) && match[2*i] >= 0 {
-					dst = append(dst, src[match[2*i]:match[2*i+1]]...)
-					break
-				}
-			}
+			continue
 		}
+		if names == nil {
+			names = r.SubexpNames()
+		}
+		dst = expandNamedGroup(dst, name, src, match, names)
 	}
 	dst = append(dst, tmpl...)
+	return dst
+}
+
+func expandNamedGroup(dst []byte, name string, src []byte, match []int, names []string) []byte {
+	for i, namei := range names {
+		if name == namei && 2*i+1 < len(match) && match[2*i] >= 0 {
+			return append(dst, src[match[2*i]:match[2*i+1]]...)
+		}
+	}
 	return dst
 }
 
@@ -1054,6 +1072,18 @@ func isIdentRune(r rune) bool {
 	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
+// replaceAllocCap returns an initial output buffer capacity for ReplaceAll*
+// without overflowing int on 32-bit architectures.
+func replaceAllocCap(srcLen int) int {
+	if srcLen <= 0 {
+		return 0
+	}
+	if srcLen <= math.MaxInt/5*4 {
+		return srcLen + srcLen/4
+	}
+	return srcLen
+}
+
 // ReplaceAll returns a copy of src, replacing matches of the pattern
 // with the replacement bytes repl.
 // Inside repl, $ signs are interpreted as in Regexp.Expand:
@@ -1079,89 +1109,42 @@ func (r *Regex) ReplaceAll(src, repl []byte) []byte {
 		return r.ReplaceAllLiteral(src, repl)
 	}
 
-	// Need to find submatches for expansion
-	// Use NumCaptures() (includes group 0) for internal buffer sizing
-	// NumSubexp() returns only parenthesized groups (excluding group 0)
-	numCaptures := r.engine.NumCaptures() // includes group 0
-
-	// Pre-allocate result buffer based on input size
-	// Estimate: input size + 25% for replacements
-	estimatedLen := len(src) * 5 / 4
-	result := make([]byte, 0, estimatedLen)
-
-	// Pre-allocate matchIndices buffer and reuse it (avoid allocation per match)
-	// This includes group 0 (entire match) plus all capture groups
-	matchIndices := make([]int, numCaptures*2)
-
+	tmpl := string(repl)
+	var subexpNames []string
+	var result []byte
 	lastEnd := 0
-	pos := 0
-	lastNonEmptyMatchEnd := -1 // Track where the last non-empty match ended
+	matched := false
 
-	for {
-		// Search from current position using FindSubmatchAt to preserve absolute positions
-		// This is critical for correct anchor handling (^ should only match at pos 0)
-		matchData := r.engine.FindSubmatchAt(src, pos)
-		if matchData == nil {
-			break
+	r.engine.ForEachSubmatch(src, -1, func(slots []int) bool {
+		if !matched {
+			result = make([]byte, 0, replaceAllocCap(len(src)))
+			matched = true
 		}
+		absStart := slots[0]
+		absEnd := slots[1]
 
-		// Get match indices (already absolute from FindSubmatchAt)
-		// Reuse pre-allocated buffer (reset values each iteration)
-		for i := 0; i < numCaptures; i++ {
-			idx := matchData.GroupIndex(i)
-			if len(idx) >= 2 {
-				matchIndices[i*2] = idx[0]
-				matchIndices[i*2+1] = idx[1]
-			} else {
-				matchIndices[i*2] = -1
-				matchIndices[i*2+1] = -1
-			}
-		}
-
-		absStart := matchIndices[0]
-		absEnd := matchIndices[1]
-
-		// Skip empty matches that start exactly where the previous non-empty match ended.
-		// This matches Go's stdlib behavior for preventing duplicate empty matches.
-		//nolint:gocritic // badCond: intentional - checking empty match at lastNonEmptyMatchEnd
-		if absStart == absEnd && absStart == lastNonEmptyMatchEnd {
-			pos = advanceAfterEmpty(src, pos)
-			if pos > len(src) {
-				break
-			}
-			continue
-		}
-
-		// Append text before match
 		result = append(result, src[lastEnd:absStart]...)
-
-		// Expand template
-		result = r.expand(result, repl, src, matchIndices)
-
+		if subexpNames == nil {
+			subexpNames = r.SubexpNames()
+		}
+		result = r.expandWithNames(result, tmpl, src, slots, subexpNames)
 		lastEnd = absEnd
+		return true
+	})
 
-		// Track non-empty match ends for the skip rule
-		if absStart != absEnd {
-			lastNonEmptyMatchEnd = absEnd
+	if !matched {
+		if len(src) == 0 {
+			return nil
 		}
-
-		// Move position past this match
-		switch {
-		case absStart == absEnd:
-			pos = advanceAfterEmpty(src, absEnd)
-		case absEnd > pos:
-			pos = absEnd
-		default:
-			pos = advanceAfterEmpty(src, pos)
-		}
-
-		if pos > len(src) {
-			break
-		}
+		out := make([]byte, len(src))
+		copy(out, src)
+		return out
 	}
 
-	// Append remaining text
 	result = append(result, src[lastEnd:]...)
+	if len(result) == 0 {
+		return nil
+	}
 	return result
 }
 
@@ -1176,7 +1159,47 @@ func (r *Regex) ReplaceAll(src, repl []byte) []byte {
 //	result := re.ReplaceAllString("user@example.com", "$1 at $2 dot $3")
 //	// result = "user at example dot com"
 func (r *Regex) ReplaceAllString(src, repl string) string {
-	return string(r.ReplaceAll([]byte(src), []byte(repl)))
+	if !strings.ContainsRune(repl, '$') {
+		return r.ReplaceAllLiteralString(src, repl)
+	}
+
+	b := stringToBytes(src)
+	var firstBuf [32]int
+	first := r.engine.FindSubmatchIndexInto(b, firstBuf[:0])
+	if first == nil {
+		return src
+	}
+
+	subexpNames := r.SubexpNames()
+	result := make([]byte, 0, replaceAllocCap(len(src)))
+	absStart := first[0]
+	absEnd := first[1]
+	result = append(result, src[:absStart]...)
+	result = r.expandWithNames(result, repl, b, first, subexpNames)
+	lastEnd := absEnd
+
+	lastMatchEnd := -1
+	var nextPos int
+	if absStart != absEnd {
+		lastMatchEnd = absEnd
+		nextPos = absEnd
+	} else {
+		nextPos = advanceAfterEmpty(b, absEnd)
+	}
+
+	if nextPos <= len(src) {
+		r.engine.ForEachSubmatchFrom(b, nextPos, lastMatchEnd, -1, func(slots []int) bool {
+			s := slots[0]
+			e := slots[1]
+			result = append(result, src[lastEnd:s]...)
+			result = r.expandWithNames(result, repl, b, slots, subexpNames)
+			lastEnd = e
+			return true
+		})
+	}
+
+	result = append(result, src[lastEnd:]...)
+	return string(result)
 }
 
 // ReplaceAllFunc returns a copy of src in which all matches of the pattern
@@ -1242,13 +1265,19 @@ func (r *Regex) ReplaceAllFunc(src []byte, repl func([]byte) []byte) []byte {
 	}
 
 	if !matched {
-		// No matches: return a copy of src (stdlib compatibility)
+		// No matches: return a copy of src (nil for empty/nil src, matching Go stdlib)
+		if len(src) == 0 {
+			return nil
+		}
 		out := make([]byte, len(src))
 		copy(out, src)
 		return out
 	}
 
 	result = append(result, src[lastEnd:]...)
+	if len(result) == 0 {
+		return nil
+	}
 	return result
 }
 
@@ -1403,7 +1432,7 @@ func (r *Regex) CountString(s string, n int) int {
 
 // FindAllSubmatch returns a slice of all successive matches of the pattern in b,
 // where each match includes all capture groups.
-// If n > 0, returns at most n matches. If n <= 0, returns all matches.
+// If n > 0, returns at most n matches. If n < 0, returns all matches. If n == 0, returns nil.
 //
 // Example:
 //
@@ -1413,21 +1442,30 @@ func (r *Regex) CountString(s string, n int) int {
 //	// matches[0][0] = "a@b.c"
 //	// matches[0][1] = "a"
 func (r *Regex) FindAllSubmatch(b []byte, n int) [][][]byte {
-	matches := r.engine.FindAllSubmatch(b, n)
-	if matches == nil {
+	if n == 0 {
 		return nil
 	}
 
-	result := make([][][]byte, len(matches))
-	for i, m := range matches {
-		result[i] = m.AllGroups()
-	}
+	var result [][][]byte
+	r.engine.ForEachSubmatch(b, n, func(slots []int) bool {
+		numGroups := len(slots) / 2
+		groups := make([][]byte, numGroups)
+		for i := 0; i < numGroups; i++ {
+			lo, hi := slots[i*2], slots[i*2+1]
+			if lo >= 0 && hi >= lo && hi <= len(b) {
+				groups[i] = b[lo:hi:hi]
+			}
+		}
+		result = append(result, groups)
+		return true
+	})
+
 	return result
 }
 
 // FindAllStringSubmatch returns a slice of all successive matches of the pattern in s,
 // where each match includes all capture groups as strings.
-// If n > 0, returns at most n matches. If n <= 0, returns all matches.
+// If n > 0, returns at most n matches. If n < 0, returns all matches. If n == 0, returns nil.
 //
 // Example:
 //
@@ -1437,21 +1475,30 @@ func (r *Regex) FindAllSubmatch(b []byte, n int) [][][]byte {
 //	// matches[0][0] = "a@b.c"
 //	// matches[0][1] = "a"
 func (r *Regex) FindAllStringSubmatch(s string, n int) [][]string {
-	matches := r.engine.FindAllSubmatch(stringToBytes(s), n)
-	if matches == nil {
+	if n == 0 {
 		return nil
 	}
 
-	result := make([][]string, len(matches))
-	for i, m := range matches {
-		result[i] = m.AllGroupStrings()
-	}
+	var result [][]string
+	r.engine.ForEachSubmatch(stringToBytes(s), n, func(slots []int) bool {
+		numGroups := len(slots) / 2
+		groups := make([]string, numGroups)
+		for i := 0; i < numGroups; i++ {
+			lo, hi := slots[i*2], slots[i*2+1]
+			if lo >= 0 && hi >= lo && hi <= len(s) {
+				groups[i] = s[lo:hi]
+			}
+		}
+		result = append(result, groups)
+		return true
+	})
+
 	return result
 }
 
 // FindAllSubmatchIndex returns a slice of all successive matches of the pattern in b,
 // where each match includes index pairs for all capture groups.
-// If n > 0, returns at most n matches. If n <= 0, returns all matches.
+// If n > 0, returns at most n matches. If n < 0, returns all matches. If n == 0, returns nil.
 //
 // Example:
 //
@@ -1460,37 +1507,35 @@ func (r *Regex) FindAllStringSubmatch(s string, n int) [][]string {
 //	// len(indices) == 2
 //	// indices[0] contains start/end pairs for each group
 func (r *Regex) FindAllSubmatchIndex(b []byte, n int) [][]int {
-	matches := r.engine.FindAllSubmatch(b, n)
-	if matches == nil {
+	if n == 0 {
 		return nil
 	}
 
-	// All matches have same number of capture groups, so use a flat buffer.
-	// This reduces allocations from N+1 to exactly 2 (flat buffer + slice headers).
-	numGroups := matches[0].NumCaptures()
-	stride := numGroups * 2
-	buf := make([]int, len(matches)*stride)
-	result := make([][]int, len(matches))
-	for i, m := range matches {
-		base := i * stride
-		for j := 0; j < numGroups; j++ {
-			idx := m.GroupIndex(j)
-			if len(idx) >= 2 {
-				buf[base+j*2] = idx[0]
-				buf[base+j*2+1] = idx[1]
-			} else {
-				buf[base+j*2] = -1
-				buf[base+j*2+1] = -1
-			}
+	var flat []int
+	stride := 0
+	r.engine.ForEachSubmatch(b, n, func(slots []int) bool {
+		if stride == 0 {
+			stride = len(slots)
 		}
-		result[i] = buf[base : base+stride : base+stride]
+		flat = append(flat, slots...)
+		return true
+	})
+	if len(flat) == 0 || stride == 0 {
+		return nil
+	}
+
+	numMatches := len(flat) / stride
+	result := make([][]int, numMatches)
+	for i := 0; i < numMatches; i++ {
+		base := i * stride
+		result[i] = flat[base : base+stride : base+stride]
 	}
 	return result
 }
 
 // FindAllStringSubmatchIndex returns a slice of all successive matches of the pattern in s,
 // where each match includes index pairs for all capture groups.
-// If n > 0, returns at most n matches. If n <= 0, returns all matches.
+// If n > 0, returns at most n matches. If n < 0, returns all matches. If n == 0, returns nil.
 //
 // Example:
 //

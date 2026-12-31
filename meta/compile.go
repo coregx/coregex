@@ -5,8 +5,10 @@
 package meta
 
 import (
+	"bytes"
 	"errors"
 	"regexp/syntax"
+	"unicode/utf8"
 
 	"github.com/coregx/ahocorasick"
 	"github.com/coregx/coregex/dfa/lazy"
@@ -590,6 +592,11 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 
 	ssCfg := buildSearchStateConfig(pikevmNFA, numCaptures, engines, strategy, onePassRes != nil)
 
+	captureBT := charClassResult.boundedBT
+	if captureBT == nil {
+		captureBT = nfa.NewBoundedBacktrackerSmall(pikevmNFA)
+	}
+
 	eng := &Engine{
 		nfa:                            nfaEngine,
 		runeNFA:                        runeNFAEngine,
@@ -599,6 +606,7 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 		reverseDFA:                     engines.reverseDFA,
 		nfaStateCount:                  nfaEngine.States(),
 		boundedBacktracker:             charClassResult.boundedBT,
+		captureBT:                      captureBT,
 		charClassSearcher:              charClassResult.charClassSrch,
 		compositeSearcher:              charClassResult.compositeSrch,
 		compositeSequenceDFA:           charClassResult.compositeSeqDFA,
@@ -624,6 +632,7 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 		statePool:                      newSearchStatePool(ssCfg),
 		stats:                          Stats{},
 	}
+	initSubmatchFastPathFlags(eng, re, literals, pf)
 
 	// Issue #158: Defer SearchState allocation to first search.
 	// The home state is NOT populated at compile time. Instead, it will be
@@ -650,20 +659,68 @@ func adjustForAnchors(pf prefilter.Prefilter, strategy Strategy, re *syntax.Rege
 	hasMultilineAnchor := hasMultilineLineAnchor(re)
 
 	if pf != nil && pf.IsComplete() {
-		if hasMultilineAnchor && !hasNonLineAnchors(re) {
-			// (?m)^ with complete literals and NO other anchors (\b, $):
+		if hasMultilineAnchor && !hasNonLineAnchors(re) && allBranchesBeginLine(re) {
+			// (?m)^ on every branch with complete literals and NO other anchors (\b, $):
 			// Use line-anchor wrapper — O(1) line-start check per candidate.
 			// This keeps IsComplete()=true so Teddy can return matches directly
 			// without expensive NFA verification.
 			pf = prefilter.WrapLineAnchor(pf)
 		} else {
-			// Other anchors (\b, $) or mixed anchors:
-			// Mark incomplete — engine must verify with NFA/DFA.
+			// Other anchors (\b, $), mixed anchors, or unanchored alternation branches:
+			// Mark incomplete and demote literal-only strategies that return raw
+			// prefilter hits without engine verification.
 			pf = prefilter.WrapIncomplete(pf)
+			if strategy == UseTeddy || strategy == UseAhoCorasick {
+				strategy = UseDFA
+			}
 		}
 	}
 
 	return pf, strategy
+}
+
+// allBranchesBeginLine reports whether every match path of re begins with a
+// multiline line-start anchor ((?m)^) and contains no embedded OpBeginLine later.
+func allBranchesBeginLine(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	switch re.Op {
+	case syntax.OpBeginLine:
+		return true
+	case syntax.OpCapture:
+		return len(re.Sub) == 1 && allBranchesBeginLine(re.Sub[0])
+	case syntax.OpAlternate:
+		if len(re.Sub) == 0 {
+			return false
+		}
+		for _, sub := range re.Sub {
+			if !allBranchesBeginLine(sub) {
+				return false
+			}
+		}
+		return true
+	case syntax.OpConcat:
+		foundLead := false
+		for _, sub := range re.Sub {
+			if !foundLead {
+				if sub.Op == syntax.OpEmptyMatch {
+					continue
+				}
+				if !allBranchesBeginLine(sub) {
+					return false
+				}
+				foundLead = true
+				continue
+			}
+			if hasMultilineLineAnchor(sub) {
+				return false
+			}
+		}
+		return foundLead
+	default:
+		return false
+	}
 }
 
 // hasNonLineAnchors checks if the pattern has anchors other than (?m)^ line start.
@@ -681,6 +738,221 @@ func hasNonLineAnchors(re *syntax.Regexp) bool {
 	for _, sub := range re.Sub {
 		if hasNonLineAnchors(sub) {
 			return true
+		}
+	}
+	return false
+}
+
+// hasNonBeginTextAnchors reports whether re contains any look assertion other
+// than a leading start-of-text anchor (\A / non-multiline ^).
+func hasNonBeginTextAnchors(re *syntax.Regexp) bool {
+	return hasNonBeginTextAnchorsRec(re, true)
+}
+
+func hasNonBeginTextAnchorsRec(re *syntax.Regexp, atStart bool) bool {
+	if re == nil {
+		return false
+	}
+	switch re.Op {
+	case syntax.OpBeginText:
+		return !atStart
+	case syntax.OpEndText, syntax.OpBeginLine, syntax.OpEndLine,
+		syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		return true
+	case syntax.OpConcat:
+		leading := atStart
+		for _, sub := range re.Sub {
+			if hasNonBeginTextAnchorsRec(sub, leading) {
+				return true
+			}
+			if sub.Op != syntax.OpBeginText && sub.Op != syntax.OpEmptyMatch {
+				leading = false
+			}
+		}
+		return false
+	case syntax.OpCapture:
+		for _, sub := range re.Sub {
+			if hasNonBeginTextAnchorsRec(sub, atStart) {
+				return true
+			}
+		}
+		return false
+	default:
+		for _, sub := range re.Sub {
+			if hasNonBeginTextAnchorsRec(sub, false) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// initSubmatchFastPathFlags computes conservatively certified fast-path flags
+// for FindSubmatch* from the parsed AST and compiled NFA.
+func initSubmatchFastPathFlags(eng *Engine, re *syntax.Regexp, literals *literal.Seq, pf prefilter.Prefilter) {
+	hasAnchors := hasAnchorAssertions(re)
+	hasAnyLook := nfaHasAnyLook(eng.nfa)
+	initOnePassSubmatchFlags(eng, re, hasAnchors, hasAnyLook)
+	initLiteralSubmatchFlags(eng, re, literals, pf, hasAnchors, hasAnyLook)
+}
+
+func initOnePassSubmatchFlags(eng *Engine, re *syntax.Regexp, hasAnchors, hasAnyLook bool) {
+	if eng.onepass == nil || eng.canMatchEmpty || hasNonGreedyQuantifier(re) {
+		return
+	}
+	eng.onePassAtZeroSafe = eng.isStartAnchored &&
+		eng.onepass.PrefixSafe() &&
+		!hasNonBeginTextAnchors(re) &&
+		!nfaHasNonBeginTextLook(eng.nfa)
+
+	eng.onePassSpanSafe = !hasAnchors && !hasAnyLook
+}
+
+func initLiteralSubmatchFlags(
+	eng *Engine,
+	re *syntax.Regexp,
+	literals *literal.Seq,
+	pf prefilter.Prefilter,
+	hasAnchors, hasAnyLook bool,
+) {
+	if pf == nil || eng.canMatchEmpty {
+		return
+	}
+
+	// Require an independently verified exact single literal matching the
+	// prefilter's LiteralLen() and free of Look states (including LookInvalidUTF8
+	// for \uFFFD), so literals truncated at MaxLiteralLen (64 bytes) or matching
+	// invalid UTF-8 bytes can never produce wrong bounds.
+	exactLitLen, isExactLit := exactSingleLiteralByteLen(re)
+	eng.exactLiteralSubmatch = isExactLit &&
+		exactLitLen > 0 &&
+		pf.IsComplete() &&
+		!eng.prefilterPartialCoverage &&
+		!hasAnchors &&
+		!hasAnyLook &&
+		pf.LiteralLen() == exactLitLen
+
+	// Only enable skip-ahead when the AST itself proves every match begins with
+	// a single mandatory case-sensitive literal prefix (without \uFFFD) and the
+	// prefilter's single literal is a verified byte prefix of that AST literal.
+	if eng.isStartAnchored || hasMultilineLineAnchor(re) ||
+		literals == nil || literals.IsPartialCoverage() || literals.Len() != 1 {
+		return
+	}
+	litBytes := literals.Get(0).Bytes
+	astPrefix := mandatorySinglePrefixBytes(re)
+	eng.skipPikeVMSafe = len(litBytes) > 0 && len(astPrefix) > 0 && bytes.HasPrefix(astPrefix, litBytes)
+}
+
+// exactSingleLiteralByteLen returns the exact UTF-8 byte length of re when the
+// entire expression is a single case-sensitive literal free of U+FFFD (which
+// also matches arbitrary 1-byte invalid UTF-8), optionally wrapped in captures
+// or trivial concatenations, with no anchors, quantifiers, or alternations.
+func exactSingleLiteralByteLen(re *syntax.Regexp) (int, bool) {
+	if re == nil {
+		return 0, false
+	}
+	switch re.Op {
+	case syntax.OpLiteral:
+		if re.Flags&syntax.FoldCase != 0 {
+			return 0, false
+		}
+		for _, r := range re.Rune {
+			if r == utf8.RuneError {
+				return 0, false
+			}
+		}
+		return len(string(re.Rune)), true
+	case syntax.OpEmptyMatch:
+		return 0, true
+	case syntax.OpCapture:
+		if len(re.Sub) != 1 {
+			return 0, false
+		}
+		return exactSingleLiteralByteLen(re.Sub[0])
+	case syntax.OpConcat:
+		total := 0
+		for _, sub := range re.Sub {
+			n, ok := exactSingleLiteralByteLen(sub)
+			if !ok {
+				return 0, false
+			}
+			total += n
+		}
+		return total, true
+	default:
+		return 0, false
+	}
+}
+
+// mandatorySinglePrefixBytes returns the mandatory leading case-sensitive UTF-8
+// byte prefix of re (after any leading zero-width assertions), stopping before
+// any U+FFFD rune (which also matches arbitrary 1-byte invalid UTF-8).
+func mandatorySinglePrefixBytes(re *syntax.Regexp) []byte {
+	if re == nil {
+		return nil
+	}
+	switch re.Op {
+	case syntax.OpLiteral:
+		if re.Flags&syntax.FoldCase != 0 || len(re.Rune) == 0 {
+			return nil
+		}
+		var out []byte
+		for _, r := range re.Rune {
+			if r == utf8.RuneError {
+				break
+			}
+			out = utf8.AppendRune(out, r)
+		}
+		return out
+	case syntax.OpCapture:
+		if len(re.Sub) != 1 {
+			return nil
+		}
+		return mandatorySinglePrefixBytes(re.Sub[0])
+	case syntax.OpConcat:
+		for _, sub := range re.Sub {
+			switch sub.Op {
+			case syntax.OpEmptyMatch, syntax.OpBeginText, syntax.OpBeginLine,
+				syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+				continue
+			default:
+				return mandatorySinglePrefixBytes(sub)
+			}
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+// nfaHasAnyLook reports whether the NFA contains any StateLook assertion.
+func nfaHasAnyLook(n *nfa.NFA) bool {
+	if n == nil {
+		return false
+	}
+	it := n.Iter()
+	for it.HasNext() {
+		if it.Next().Kind() == nfa.StateLook {
+			return true
+		}
+	}
+	return false
+}
+
+// nfaHasNonBeginTextLook reports whether the NFA contains any StateLook assertion
+// other than LookStartText.
+func nfaHasNonBeginTextLook(n *nfa.NFA) bool {
+	if n == nil {
+		return false
+	}
+	it := n.Iter()
+	for it.HasNext() {
+		st := it.Next()
+		if st.Kind() == nfa.StateLook {
+			if look, _ := st.Look(); look != nfa.LookStartText {
+				return true
+			}
 		}
 	}
 	return false
