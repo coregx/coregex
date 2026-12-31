@@ -137,9 +137,11 @@ func (b *BoundedBacktracker) MaxInputSize() int {
 // CanHandle returns true if this engine can handle the given input size.
 // Returns false if the visited array would exceed maxVisitedSize entries.
 func (b *BoundedBacktracker) CanHandle(haystackLen int) bool {
-	// Need (numStates * (haystackLen + 1)) entries
-	entriesNeeded := b.numStates * (haystackLen + 1)
-	return entriesNeeded <= b.maxVisitedSize
+	if haystackLen < 0 || b.numStates <= 0 || b.maxVisitedSize < b.numStates {
+		return false
+	}
+	// Compare via division (MaxInputSize) to avoid signed int overflow on 32-bit platforms.
+	return haystackLen <= b.MaxInputSize()
 }
 
 // reset prepares the given state for a new search.

@@ -248,7 +248,9 @@ func (c *Compiler) compileLiteral(re *syntax.Regexp) (start, end StateID, err er
 
 	for _, r := range runes {
 		switch {
-		case r == '\uFFFD' && !foldCase:
+		case r == '\uFFFD':
+			// U+FFFD has no case-fold equivalents, so FoldCase must still
+			// emit the LookInvalidUTF8 fallback for invalid UTF-8 bytes.
 			nextState, err := c.compileRuneFFFD(prev, &first)
 			if err != nil {
 				return InvalidState, InvalidState, err
@@ -851,12 +853,16 @@ func (c *Compiler) compileUTF83ByteRangeSimple(lo, hi rune, endState StateID) []
 	return starts
 }
 
-// compileUTF84ByteRange builds NFA for 4-byte UTF-8 range [lo, hi] (U+10000-U+10FFFF).
-// 4-byte: lead 0xF0-0xF4, cont1-3 0x80-0xBF
-func (c *Compiler) compileUTF84ByteRange(lo, hi rune, endState StateID) []StateID {
-	var starts []StateID
+// utf8ByteRange represents an inclusive byte range [lo, hi] for a single byte position.
+type utf8ByteRange struct {
+	lo, hi byte
+}
 
-	// Clamp to valid Unicode range
+// compileUTF84ByteRange builds an exact NFA for 4-byte UTF-8 range [lo, hi] (U+10000-U+10FFFF).
+// Because 4-byte UTF-8 encodings are strictly order-preserving with no surrogate gap,
+// lexicographic interval splitting produces at most 7 exact 4-byte range sequences.
+func (c *Compiler) compileUTF84ByteRange(lo, hi rune, endState StateID) []StateID {
+	// Clamp to valid 4-byte Unicode range
 	if hi > 0x10FFFF {
 		hi = 0x10FFFF
 	}
@@ -864,39 +870,84 @@ func (c *Compiler) compileUTF84ByteRange(lo, hi rune, endState StateID) []StateI
 		lo = 0x10000
 	}
 	if lo > hi {
-		return starts
+		return nil
 	}
 
-	// UTF-8 4-byte encoding: 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx
-	// For simplicity, use a conservative approach: match any valid 4-byte sequence in range
-	// This creates more states but is correct
+	var loBytes, hiBytes [4]byte
+	encodeRune(loBytes[:], lo)
+	encodeRune(hiBytes[:], hi)
 
-	loLead := byte(0xF0 | (lo >> 18))
-	hiLead := byte(0xF0 | (hi >> 18))
-
-	for leadVal := loLead; leadVal <= hiLead; leadVal++ {
-		// Determine cont1 range for this lead byte
-		var c1Lo, c1Hi byte
-		if leadVal == 0xF0 {
-			c1Lo = 0x90 // F0 requires cont1 >= 0x90
-		} else {
-			c1Lo = 0x80
+	seqs := splitUTF84ByteRanges(loBytes, hiBytes)
+	cache := newUtf8SuffixCache()
+	starts := make([]StateID, 0, len(seqs))
+	for _, seq := range seqs {
+		target := endState
+		for i := 3; i >= 0; i-- {
+			target = cache.getOrCreate(c.builder, target, seq[i].lo, seq[i].hi)
 		}
-		if leadVal == 0xF4 {
-			c1Hi = 0x8F // F4 requires cont1 <= 0x8F
-		} else {
-			c1Hi = 0xBF
-		}
-
-		// Build states for each lead byte value
-		cont3 := c.builder.AddByteRange(0x80, 0xBF, endState)
-		cont2 := c.builder.AddByteRange(0x80, 0xBF, cont3)
-		cont1 := c.builder.AddByteRange(c1Lo, c1Hi, cont2)
-		lead := c.builder.AddByteRange(leadVal, leadVal, cont1)
-		starts = append(starts, lead)
+		starts = append(starts, target)
 	}
-
 	return starts
+}
+
+// splitUTF84ByteRanges decomposes a 4-byte UTF-8 encoded range [lo, hi] into
+// exact, disjoint byte-range 4-tuples covering precisely the encodings in [lo, hi].
+func splitUTF84ByteRanges(lo, hi [4]byte) [][4]utf8ByteRange {
+	var out [][4]utf8ByteRange
+	var cur [4]utf8ByteRange
+	splitUTF8ByteRangesRec(lo[:], hi[:], 0, &cur, &out)
+	return out
+}
+
+func splitUTF8ByteRangesRec(lo, hi []byte, depth int, cur *[4]utf8ByteRange, out *[][4]utf8ByteRange) {
+	if len(lo) == 1 {
+		cur[depth] = utf8ByteRange{lo: lo[0], hi: hi[0]}
+		*out = append(*out, *cur)
+		return
+	}
+	if lo[0] == hi[0] {
+		cur[depth] = utf8ByteRange{lo: lo[0], hi: lo[0]}
+		splitUTF8ByteRangesRec(lo[1:], hi[1:], depth+1, cur, out)
+		return
+	}
+
+	midLo := lo[0]
+	midHi := hi[0]
+
+	if !allBytesEqual(lo[1:], 0x80) {
+		cur[depth] = utf8ByteRange{lo: lo[0], hi: lo[0]}
+		maxTail := [3]byte{0xBF, 0xBF, 0xBF}
+		splitUTF8ByteRangesRec(lo[1:], maxTail[:len(lo)-1], depth+1, cur, out)
+		midLo++
+	}
+
+	hasHighTail := !allBytesEqual(hi[1:], 0xBF)
+	if hasHighTail {
+		midHi--
+	}
+
+	if midLo <= midHi {
+		cur[depth] = utf8ByteRange{lo: midLo, hi: midHi}
+		for i := depth + 1; i < 4; i++ {
+			cur[i] = utf8ByteRange{lo: 0x80, hi: 0xBF}
+		}
+		*out = append(*out, *cur)
+	}
+
+	if hasHighTail {
+		cur[depth] = utf8ByteRange{lo: hi[0], hi: hi[0]}
+		minTail := [3]byte{0x80, 0x80, 0x80}
+		splitUTF8ByteRangesRec(minTail[:len(hi)-1], hi[1:], depth+1, cur, out)
+	}
+}
+
+func allBytesEqual(b []byte, v byte) bool {
+	for _, x := range b {
+		if x != v {
+			return false
+		}
+	}
+	return true
 }
 
 // buildUTF8NonASCIIBranches builds NFA branches for all valid UTF-8 multi-byte sequences.
@@ -1524,7 +1575,7 @@ func (c *Compiler) compileQuest(sub *syntax.Regexp, nonGreedy bool) (start, end 
 // compileRepeat compiles a{m,n} (greedy) or a{m,n}? (non-greedy)
 func (c *Compiler) compileRepeat(sub *syntax.Regexp, minCount, maxCount int, nonGreedy bool) (start, end StateID, err error) {
 	if maxCount == -1 {
-		// a{m,} = aaa...a* (minCount copies + star)
+		// a{m,} = a{m-1}a+ (or a* when m == 0, a+ when m == 1)
 		return c.compileRepeatMin(sub, minCount, nonGreedy)
 	}
 	if minCount == maxCount {
@@ -1554,23 +1605,33 @@ func (c *Compiler) compileRepeatExact(sub *syntax.Regexp, n int) (start, end Sta
 
 // compileRepeatMin compiles a{m,} (greedy) or a{m,}? (non-greedy)
 func (c *Compiler) compileRepeatMin(sub *syntax.Regexp, minCount int, nonGreedy bool) (start, end StateID, err error) {
+	if minCount < 0 {
+		return InvalidState, InvalidState, &CompileError{
+			Err: fmt.Errorf("invalid repeat min %d", minCount),
+		}
+	}
 	if minCount == 0 {
 		return c.compileStar(sub, nonGreedy)
 	}
+	if minCount == 1 {
+		return c.compilePlus(sub, nonGreedy)
+	}
 
-	// Concatenate minCount copies + star
-	var subs []*syntax.Regexp
-	for i := 0; i < minCount; i++ {
+	// Concatenate (minCount - 1) copies + plus (matching Go stdlib simplify).
+	// Using a{m-1}a+ instead of a{m}a* avoids an extra trailing empty iteration
+	// that would overwrite capture groups for nullable sub-expressions like (a?){1,}.
+	subs := make([]*syntax.Regexp, 0, minCount)
+	for i := 0; i < minCount-1; i++ {
 		subs = append(subs, sub)
 	}
-	// Create synthetic star with correct NonGreedy flag
-	starFlags := syntax.Flags(0)
+	// Create synthetic plus with correct NonGreedy flag
+	plusFlags := syntax.Flags(0)
 	if nonGreedy {
-		starFlags |= syntax.NonGreedy
+		plusFlags |= syntax.NonGreedy
 	}
 	subs = append(subs, &syntax.Regexp{
-		Op:    syntax.OpStar,
-		Flags: starFlags,
+		Op:    syntax.OpPlus,
+		Flags: plusFlags,
 		Sub:   []*syntax.Regexp{sub},
 	})
 	return c.compileConcat(subs)
