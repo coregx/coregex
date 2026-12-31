@@ -133,7 +133,7 @@ func (b *Builder) buildPrefilter() prefilter.Prefilter {
 //  2. Follow all epsilon transitions (Split, Epsilon)
 //  3. Follow StateLook transitions only if assertion is satisfied
 //  4. Collect all reachable states
-//  5. Return sorted list for consistent ordering
+//  5. Return states in DFS priority order
 func (b *Builder) epsilonClosure(states []nfa.StateID, lookHave LookSet) []nfa.StateID {
 	closure := acquireStateSet()
 	defer releaseStateSet(closure)
@@ -169,30 +169,15 @@ func (b *Builder) epsilonClosure(states []nfa.StateID, lookHave LookSet) []nfa.S
 //
 // This effectively simulates one step of the NFA for all active states.
 func (b *Builder) moveWithWordContext(states []nfa.StateID, input byte, isFromWord bool) []nfa.StateID {
-	return b.moveWithWordContextBreak(states, input, isFromWord, false)
+	states = b.resolveWordBoundaries(states, isFromWord != isWordByte(input))
+	next, _ := b.moveResolved(states, input, false)
+	return next
 }
 
-// moveWithWordContextBreak is moveWithWordContext with optional break-at-match.
-// When breakAtMatch is true, iteration stops at the first Match state encountered.
-// This implements Rust's determinize::next break semantics (mod.rs:284):
-// after finding a Match, remaining states (prefix restarts) are not processed,
-// so the DFA reaches dead state and terminates with the committed match.
-//
-// Critical: uses INCREMENTAL epsilon closure (per-target, like Rust) instead of
-// batch closure. This ensures that each ByteRange target's epsilon closure is
-// added to the result set in iteration order. Match states from earlier targets
-// appear before prefix restart states from later targets, making break-at-match
-// work correctly for all patterns.
-func (b *Builder) moveWithWordContextBreak(states []nfa.StateID, input byte, isFromWord bool, breakAtMatch bool) []nfa.StateID {
-	var resolvedStates []nfa.StateID
-	if !b.hasWordBoundary {
-		resolvedStates = states
-	} else {
-		isCurrentWord := isWordByte(input)
-		wordBoundarySatisfied := isFromWord != isCurrentWord
-		resolvedStates = b.resolveWordBoundaries(states, wordBoundarySatisfied)
-	}
-
+// moveResolved steps the ordered closure after resolving lookahead. A match
+// belongs to the source position. Only higher-priority threads may extend it
+// when breakAtMatch is set. Reverse searches keep all continuations.
+func (b *Builder) moveResolved(states []nfa.StateID, input byte, breakAtMatch bool) ([]nfa.StateID, bool) {
 	// Determine look assertions satisfied after this byte transition.
 	var lookAfter LookSet
 	if input == '\n' {
@@ -204,15 +189,19 @@ func (b *Builder) moveWithWordContextBreak(states []nfa.StateID, input byte, isF
 	// where each matched target is epsilon-closed into sparses.set2 in iteration order.
 	result := acquireStateSet()
 
-	for _, sid := range resolvedStates {
+	matched := false
+	for _, sid := range states {
 		state := b.nfa.State(sid)
 		if state == nil {
 			continue
 		}
 
-		// Rust determinize::next (mod.rs:284): break at Match state.
-		if breakAtMatch && state.Kind() == nfa.StateMatch {
-			break
+		if state.Kind() == nfa.StateMatch {
+			matched = true
+			if breakAtMatch {
+				break
+			}
+			continue
 		}
 
 		switch state.Kind() {
@@ -231,14 +220,9 @@ func (b *Builder) moveWithWordContextBreak(states []nfa.StateID, input byte, isF
 		}
 	}
 
-	if result.Len() == 0 {
-		releaseStateSet(result)
-		return nil
-	}
-
-	resultSlice := result.ToSliceInsertionOrder()
+	next := result.ToSliceInsertionOrder()
 	releaseStateSet(result)
-	return resultSlice
+	return next, matched
 }
 
 // epsilonClosureInto adds a single state and its epsilon closure to an existing
@@ -295,142 +279,21 @@ func (b *Builder) epsilonClosureInto(result *StateSet, seed nfa.StateID, lookHav
 	}
 }
 
-// resolveWordBoundaries expands the NFA state set by following word boundary assertions
-// (StateLook(\b) and StateLook(\B)) that are now satisfied.
-//
-// This is necessary because word boundary assertions can't be resolved during initial
-// epsilon closure - they require knowledge of BOTH the previous byte (isFromWord) AND
-// the current byte being consumed. This function is called during move() after we know
-// both bytes.
-//
-// The expansion follows:
-//   - StateLook(\b) if wordBoundarySatisfied is true
-//   - StateLook(\B) if wordBoundarySatisfied is false
-//   - Epsilon and Split transitions (to reach consuming states after word boundaries)
-//
-// This enables patterns like \bword to work correctly:
-//  1. Start state contains StateLook(\b) but not states after it
-//  2. When consuming 'w', we check word boundary (satisfied at word start)
-//  3. resolveWordBoundaries follows StateLook(\b) → ByteRange('w')
-//  4. Now ByteRange('w') can match and continue
-//
-// IMPORTANT: This function only expands states reachable by CROSSING a word boundary assertion.
-// It does NOT follow epsilon/split transitions from states that haven't crossed a word boundary.
-// This prevents false matches in patterns without word boundaries (like `a*`).
-func (b *Builder) resolveWordBoundaries(states []nfa.StateID, wordBoundarySatisfied bool) []nfa.StateID {
-	// First, find states reachable by crossing a word boundary assertion
-	// We track states that have crossed a boundary separately (use pooled StateSet)
-	crossedBoundary := acquireStateSet()
-	stack := make([]nfa.StateID, 0, len(states))
-
-	// Start by looking for word boundary assertions in input states
-	for _, sid := range states {
-		state := b.nfa.State(sid)
-		if state == nil {
-			continue
-		}
-		if state.Kind() == nfa.StateLook {
-			look, next := state.Look()
-			if next == nfa.InvalidState {
-				continue
-			}
-			// Check if word boundary assertion is satisfied
-			switch look {
-			case nfa.LookWordBoundary:
-				if wordBoundarySatisfied && !crossedBoundary.Contains(next) {
-					crossedBoundary.Add(next)
-					stack = append(stack, next)
-				}
-			case nfa.LookNoWordBoundary:
-				if !wordBoundarySatisfied && !crossedBoundary.Contains(next) {
-					crossedBoundary.Add(next)
-					stack = append(stack, next)
-				}
-			}
-		}
+// wordLook selects the one word assertion satisfied at this position.
+func wordLook(boundary bool) LookSet {
+	if boundary {
+		return LookWordBoundary
 	}
+	return LookNoWordBoundary
+}
 
-	// If no word boundary was crossed, return original states unchanged
-	if len(stack) == 0 {
-		releaseStateSet(crossedBoundary)
+// resolveWordBoundaries expands each satisfied assertion in place in DFS
+// order. Appending or sorting the expansion changes alternation priority.
+func (b *Builder) resolveWordBoundaries(states []nfa.StateID, boundary bool) []nfa.StateID {
+	if !b.hasWordBoundary {
 		return states
 	}
-
-	// Now expand states reachable from crossed boundaries via epsilon/split
-	for len(stack) > 0 {
-		current := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-
-		state := b.nfa.State(current)
-		if state == nil {
-			continue
-		}
-
-		switch state.Kind() {
-		case nfa.StateLook:
-			// Continue through any additional word boundary assertions
-			look, next := state.Look()
-			if next == nfa.InvalidState {
-				continue
-			}
-			switch look {
-			case nfa.LookWordBoundary:
-				if wordBoundarySatisfied && !crossedBoundary.Contains(next) {
-					crossedBoundary.Add(next)
-					stack = append(stack, next)
-				}
-			case nfa.LookNoWordBoundary:
-				if !wordBoundarySatisfied && !crossedBoundary.Contains(next) {
-					crossedBoundary.Add(next)
-					stack = append(stack, next)
-				}
-			}
-
-		case nfa.StateEpsilon:
-			// Follow epsilon transitions to reach consuming states after word boundaries
-			next := state.Epsilon()
-			if next != nfa.InvalidState && !crossedBoundary.Contains(next) {
-				crossedBoundary.Add(next)
-				stack = append(stack, next)
-			}
-
-		case nfa.StateSplit:
-			// Follow split transitions
-			left, right := state.Split()
-			if left != nfa.InvalidState && !crossedBoundary.Contains(left) {
-				crossedBoundary.Add(left)
-				stack = append(stack, left)
-			}
-			if right != nfa.InvalidState && !crossedBoundary.Contains(right) {
-				crossedBoundary.Add(right)
-				stack = append(stack, right)
-			}
-
-		case nfa.StateCapture:
-			// Follow through capture states when resolving word boundaries
-			// Fix for Issue #15: capture states are epsilon transitions
-			_, _, next := state.Capture()
-			if next != nfa.InvalidState && !crossedBoundary.Contains(next) {
-				crossedBoundary.Add(next)
-				stack = append(stack, next)
-			}
-		}
-	}
-
-	// Combine original states with states reached by crossing word boundaries
-	result := acquireStateSet()
-	for _, sid := range states {
-		result.Add(sid)
-	}
-	for _, sid := range crossedBoundary.ToSlice() {
-		result.Add(sid)
-	}
-	releaseStateSet(crossedBoundary)
-
-	// Get result slice before releasing
-	resultSlice := result.ToSlice()
-	releaseStateSet(result)
-	return resultSlice
+	return b.epsilonClosure(states, wordLook(boundary))
 }
 
 // containsMatchState returns true if any state in the set is a match state
@@ -455,23 +318,22 @@ func (b *Builder) containsMatchState(states []nfa.StateID) bool {
 // This is called after the main search loop when we've exhausted input
 // but might still have pending word boundary assertions that could match.
 func (b *Builder) CheckEOIMatch(states []nfa.StateID, isFromWord bool) bool {
-	// At EOI, "next" byte is non-word, so:
-	// - \b is satisfied if isFromWord is true (transition from word to non-word)
-	// - \B is satisfied if isFromWord is false (staying in non-word)
-	wordBoundarySatisfied := isFromWord
+	return b.matchesWithLook(states, LookSetForEOI()|wordLook(isFromWord))
+}
 
-	// Resolve word boundary assertions
-	resolved := b.resolveWordBoundaries(states, wordBoundarySatisfied)
-
-	// Also check end-of-text assertions (\z, $)
-	// At EOI, both are satisfied
-	lookHave := LookSetForEOI()
-
-	// Expand with end-of-text assertions
-	final := b.epsilonClosure(resolved, lookHave)
-
-	// Check if any resulting state is a match
-	return b.containsMatchState(final)
+// matchesWithLook tests zero-width assertions together, so chains like
+// $ followed by a word boundary work in either order. No slice copy is
+// needed because the caller only needs the existence of a match.
+func (b *Builder) matchesWithLook(states []nfa.StateID, look LookSet) bool {
+	if b.containsMatchState(states) {
+		return true
+	}
+	closure := acquireStateSet()
+	defer releaseStateSet(closure)
+	for _, sid := range states {
+		b.epsilonClosureInto(closure, sid, look)
+	}
+	return b.containsMatchState(closure.dense[:closure.size])
 }
 
 // Compile is a convenience function to build a DFA from an NFA with default config

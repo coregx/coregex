@@ -16,12 +16,8 @@ var ErrCacheFull = &DFAError{
 	Message: "DFA state cache is full",
 }
 
-// errCacheCleared is an internal sentinel error returned by determinize()
-// when the cache was cleared and rebuilt. The search loop must re-obtain
-// the current state from the start state at the current position and continue.
-//
-// This is NOT a real error - it signals that the search should restart
-// DFA processing from the current position with a fresh cache.
+// errCacheCleared signals that all previous state IDs are stale. Fall back
+// from the original search position to preserve the consumed prefix.
 var errCacheCleared = &DFAError{
 	Kind:    CacheCleared,
 	Message: "DFA cache was cleared and rebuilt",
@@ -52,8 +48,6 @@ const (
 	CacheFull ErrorKind = iota
 
 	// CacheCleared indicates the cache was cleared and rebuilt.
-	// This is an internal signal, not a real error. The search loop
-	// should re-obtain the current state and continue from the current position.
 	CacheCleared
 
 	// StateLimitExceeded indicates too many states were created

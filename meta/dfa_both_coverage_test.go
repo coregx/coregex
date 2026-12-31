@@ -389,6 +389,17 @@ func TestIsDigitRunSkipSafe(t *testing.T) {
 		{`\d+`, true},
 		{`[0-9]+`, true},
 		{`\d*`, true},
+		{`(\d{2,})5`, true},
+		{`[0-9]+(?:\b|a)`, true},
+		{`[1-9]+:[0-9]+`, false},
+		{`[0-5]*\d`, false},
+		{`[2-9]{2,}x`, false},
+		{`[0-35-9]+x`, false},
+		{`\d+?5`, false},
+		{`\d*?5`, false},
+		{`\d{2,}?5`, false},
+		{`(\d+a|5b)`, false},
+		{`\b\d+`, false},
 		{`\d{1,3}`, false}, // bounded repetition
 		{`\w+`, false},     // not digit class
 		{`[a-z]+`, false},

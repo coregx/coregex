@@ -122,10 +122,9 @@ func collectEdgesFromState(state *State, from StateID, reverseEdges map[StateID]
 			reverseEdges[to] = append(reverseEdges[to], reverseEdge{from: from, kind: edgeEpsilon})
 		}
 	case StateLook:
-		// Look assertions are zero-width, treat as epsilon for edge collection
-		_, to := state.Look()
+		look, to := state.Look()
 		if to != InvalidState {
-			reverseEdges[to] = append(reverseEdges[to], reverseEdge{from: from, kind: edgeEpsilon})
+			reverseEdges[to] = append(reverseEdges[to], reverseEdge{from: from, kind: edgeEpsilon, look: look})
 		}
 	}
 }
@@ -302,6 +301,18 @@ type reverseEdge struct {
 	kind edgeKind
 	lo   byte // for byte range edges
 	hi   byte // for byte range edges
+	look Look // only symmetric word assertions survive reversal
+}
+
+// target preserves word boundaries on individual zero-width edges. Swapping
+// the two adjacent bytes does not change whether their word classes differ.
+// Directional assertions still require verification by the forward engine.
+func (e reverseEdge) target(builder *Builder, revStateMap map[StateID]StateID) (StateID, bool) {
+	id, ok := revStateMap[e.from]
+	if ok && (e.look == LookWordBoundary || e.look == LookNoWordBoundary) {
+		id = builder.AddLook(e.look, id)
+	}
+	return id, ok
 }
 
 type edgeKind uint8
@@ -408,7 +419,7 @@ func fillReverseState(builder *Builder, revID StateID, edges []reverseEdge, revS
 func fillStartStateWithIncoming(builder *Builder, proxyID StateID, edges []reverseEdge, revStateMap map[StateID]StateID, matchID StateID, forAnchored bool) {
 	var transStarts []StateID
 	for _, edge := range edges {
-		revTarget, ok := revStateMap[edge.from]
+		revTarget, ok := edge.target(builder, revStateMap)
 		if !ok {
 			continue
 		}
@@ -440,7 +451,7 @@ func fillStartStateWithIncoming(builder *Builder, proxyID StateID, edges []rever
 // fillEpsilonState fills a state for pure epsilon transitions
 func fillEpsilonState(builder *Builder, revID StateID, epsilonEdges []reverseEdge, revStateMap map[StateID]StateID) {
 	if len(epsilonEdges) == 1 {
-		revTarget := revStateMap[epsilonEdges[0].from]
+		revTarget, _ := epsilonEdges[0].target(builder, revStateMap)
 		_ = builder.Patch(revID, revTarget)
 		return
 	}
@@ -449,7 +460,7 @@ func fillEpsilonState(builder *Builder, revID StateID, epsilonEdges []reverseEdg
 	// The revID should be a split - update it
 	targets := make([]StateID, 0, len(epsilonEdges))
 	for _, edge := range epsilonEdges {
-		if revTarget, ok := revStateMap[edge.from]; ok {
+		if revTarget, ok := edge.target(builder, revStateMap); ok {
 			targets = append(targets, revTarget)
 		}
 	}
@@ -513,7 +524,7 @@ func fillMixedState(builder *Builder, revID StateID, byteRangeEdges, epsilonEdge
 	// Collect epsilon targets
 	epsilonTargets := make([]StateID, 0, len(epsilonEdges))
 	for _, edge := range epsilonEdges {
-		if revTarget, ok := revStateMap[edge.from]; ok {
+		if revTarget, ok := edge.target(builder, revStateMap); ok {
 			epsilonTargets = append(epsilonTargets, revTarget)
 		}
 	}

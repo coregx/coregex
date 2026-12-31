@@ -5,8 +5,8 @@
 // building the complete DFA upfront. This provides:
 //   - Fast matching: O(n) time complexity (linear in input length)
 //   - Bounded memory: States are cached with a configurable limit
-//   - Cache clear & continue: When cache fills, it clears and rebuilds on demand
-//   - Graceful degradation: Falls back to NFA only after too many cache clears
+//   - Cache reuse: A full cache can be cleared for subsequent searches
+//   - Graceful degradation: PikeVM retries the original search on DFA failure
 //
 // The lazy approach is ideal for:
 //   - Patterns with many potential states (avoids exponential blowup)
@@ -35,8 +35,6 @@
 package lazy
 
 import (
-	"errors"
-
 	"github.com/coregx/coregex/nfa"
 	"github.com/coregx/coregex/prefilter"
 	"github.com/coregx/coregex/simd"
@@ -52,7 +50,6 @@ import (
 //   - An NFA (the source automaton) — immutable
 //   - A configuration — immutable
 //   - An optional prefilter for fast candidate finding — immutable
-//   - A PikeVM for NFA fallback — shared with Engine (Issue #158)
 //   - ByteClasses for alphabet reduction — immutable
 //
 // Thread safety: The DFA struct is immutable after compilation and safe
@@ -74,7 +71,7 @@ type DFA struct {
 	unanchoredStart nfa.StateID
 
 	// hasWordBoundary is true if the pattern contains \b or \B assertions.
-	// When false, we can skip expensive word boundary checks in the search loop.
+	// When true, determinize resolves them with the next input byte.
 	hasWordBoundary bool
 
 	// hasEndLine is true if the NFA contains EndLine ($) look assertions.
@@ -158,60 +155,21 @@ func (d *DFA) FindAt(cache *DFACache, haystack []byte, at int) int {
 		return -1
 	}
 
-	if at == len(haystack) {
-		// At end of input - check if empty string matches
-		if d.matchesEmpty(cache) {
-			return at
-		}
-		return -1
-	}
-
-	if len(haystack) == 0 {
-		// Check if empty string matches
-		if d.matchesEmpty(cache) {
-			return 0
-		}
-		return -1
-	}
-
 	// If prefilter available, use it to find candidates
-	if d.prefilter != nil {
+	if d.prefilter != nil && at < len(haystack) {
 		return d.findWithPrefilterAt(cache, haystack, at)
 	}
 
 	// No prefilter: use DFA search from position 'at'
 	// The NFA now has proper unanchored start state with implicit (?s:.)*? prefix,
 	// so DFA search is O(n) for both anchored and unanchored patterns
-	return d.searchAt(cache, haystack, at)
+	return d.searchForward(cache, haystack, at, at, false)
 }
 
-// SearchAt performs DFA search from position 'at' WITHOUT using prefilter.
-// Returns the end position of the match, or -1 if no match.
-//
-// This is useful when the caller has already located a candidate position
-// (e.g., via reverse search) and needs forward DFA scan for greedy matching.
-// Unlike FindAt, this always uses direct DFA search, avoiding prefilter overhead.
+// SearchAt returns the end of the leftmost-first match from at, or -1.
+// It starts the DFA directly, skipping FindAt's initial prefilter scan.
 func (d *DFA) SearchAt(cache *DFACache, haystack []byte, at int) int {
-	if at > len(haystack) {
-		return -1
-	}
-
-	if at == len(haystack) {
-		if d.matchesEmpty(cache) {
-			return at
-		}
-		return -1
-	}
-
-	if len(haystack) == 0 {
-		if d.matchesEmpty(cache) {
-			return 0
-		}
-		return -1
-	}
-
-	// Direct DFA search without prefilter
-	return d.searchAt(cache, haystack, at)
+	return d.searchForward(cache, haystack, at, at, false)
 }
 
 // SearchAtAnchored performs ANCHORED DFA search from position 'at'.
@@ -221,313 +179,58 @@ func (d *DFA) SearchAt(cache *DFACache, haystack []byte, at int) int {
 // requires the match to begin exactly at position 'at' (no implicit (?s:.)*? prefix).
 // This is used by ReverseSuffix after finding match start via reverse DFA.
 func (d *DFA) SearchAtAnchored(cache *DFACache, haystack []byte, at int) int {
+	return d.searchAnchored(cache, haystack, at, false)
+}
+
+// searchAnchored verifies exactly one candidate, even on cache exhaustion.
+// Like the unanchored search, only boolean queries can stop at the first tag.
+func (d *DFA) searchAnchored(cache *DFACache, haystack []byte, at int, earliest bool) int {
 	if at > len(haystack) {
 		return -1
 	}
-
-	if at == len(haystack) {
-		if d.matchesEmpty(cache) {
-			return at
-		}
-		return -1
-	}
-
-	if len(haystack) == 0 {
-		if d.matchesEmpty(cache) {
-			return 0
-		}
-		return -1
-	}
-
-	// Get ANCHORED start state (requires match to start exactly at 'at')
-	currentState := d.getStartState(cache, haystack, at, true)
-	if currentState == nil {
-		return d.nfaFallback(cache, haystack, at)
+	start := d.getStartState(cache, haystack, at, true)
+	if start == nil {
+		return d.nfaFallbackAnchored(cache, haystack, at)
 	}
 
 	lastMatch := -1
-	// With 1-byte match delay, start states are never match states.
-
-	sid := currentState.id
+	sid := start.id
 	ft := cache.flatTrans
-	ftLen := len(ft)
-
 	for pos := at; pos < len(haystack); pos++ {
 		b := haystack[pos]
-
-		if d.hasWordBoundary {
-			st := cache.getState(sid)
-			if st != nil && st.checkWordBoundaryFast(b) {
-				return pos
-			}
-		}
-
-		classIdx := int(d.byteToClass(b))
-		offset := sid.Offset() + classIdx
-		var nextID StateID
-		if offset < ftLen {
-			nextID = ft[offset]
-		} else {
-			nextID = InvalidState
-		}
-
-		switch nextID {
-		case InvalidState:
-			currentState = cache.getState(sid)
-			if currentState == nil {
-				return d.nfaFallback(cache, haystack, at)
-			}
-			nextState, err := d.determinize(cache, currentState, b)
-			if err != nil {
-				if isCacheCleared(err) {
-					currentState = d.getStartState(cache, haystack, pos, true)
-					if currentState == nil {
-						return d.nfaFallback(cache, haystack, at)
-					}
-					sid = currentState.id
-					ft = cache.flatTrans
-					ftLen = len(ft)
-					pos--
-					continue
-				}
-				return d.nfaFallback(cache, haystack, at)
-			}
-			if nextState == nil {
-				return lastMatch
-			}
-			sid = nextState.id
+		next := ft[sid.Offset()+int(d.byteToClass(b))]
+		if next == InvalidState {
+			next = d.buildTransition(cache, sid, b)
 			ft = cache.flatTrans
-			ftLen = len(ft)
-
-		case DeadState:
-			return lastMatch
-
+		}
+		switch next {
 		case QuitState:
 			return d.nfaFallbackAnchored(cache, haystack, at)
-
-		default:
-			sid = nextID
+		case DeadState:
+			return lastMatch
 		}
-
-		// 1-byte match delay: check AFTER transition.
-		// With delay, the match tag on the new sid means the previous state
-		// had an NFA match. The exclusive match end = pos (the byte just
-		// consumed), because the delay already shifts by 1 byte.
-		// Rust: mat = Some(HalfMatch::new(pattern, at)) — at is the byte index.
-		if cache.IsMatchState(sid) {
+		sid = next
+		// A delayed match ends just before the byte that resolved it.
+		if sid.IsMatchTag() {
+			if earliest {
+				return pos
+			}
 			lastMatch = pos
 		}
 	}
-
-	// EOI: truncated UTF-8 at end → PikeVM fallback
 	if d.needsEOIFallback(cache, sid) {
 		return d.nfaFallbackAnchored(cache, haystack, at)
 	}
-	// EOI: check for delayed match at end of input.
-	eoi := cache.getState(sid)
-	if eoi != nil && d.checkEOIMatch(eoi) {
+	if d.checkEOIMatch(cache.getState(sid)) {
 		return len(haystack)
 	}
-
 	return lastMatch
 }
 
-// SearchFirstAt finds the end of the FIRST match (leftmost-first semantics).
-// Unlike SearchAt which returns the end of the leftmost-LONGEST match,
-// this returns the end of the first match and does NOT extend further.
-//
-// This is used by bidirectional DFA search: forward DFA finds first match end,
-// then reverse DFA finds the exact start. Leftmost-longest would over-extend
-// past the first match for patterns like "[^"]*" on input with multiple matches.
+// SearchFirstAt returns the earliest accepting end without extending a
+// greedy match. Use SearchAt for the full leftmost-first match.
 func (d *DFA) SearchFirstAt(cache *DFACache, haystack []byte, at int) int {
-	if at > len(haystack) {
-		return -1
-	}
-
-	if at == len(haystack) {
-		if d.matchesEmpty(cache) {
-			return at
-		}
-		return -1
-	}
-
-	if len(haystack) == 0 {
-		if d.matchesEmpty(cache) {
-			return 0
-		}
-		return -1
-	}
-
-	return d.searchFirstAt(cache, haystack, at)
-}
-
-// searchFirstAt is the core DFA search with early termination after first match.
-// Returns the end of the first match found, without extending for longest match.
-// With 1-byte match delay + break-at-match in determinize, the DFA naturally
-// reaches dead state after a match can't extend, providing leftmost-first semantics.
-func (d *DFA) searchFirstAt(cache *DFACache, haystack []byte, startPos int) int { //nolint:funlen // 4x unrolled hot loop with integrated prefilter
-	if d.isAlwaysAnchored && startPos > 0 {
-		return -1
-	}
-
-	startState := d.getStartStateForUnanchored(cache, haystack, startPos)
-	if startState == nil {
-		return d.nfaFallback(cache, haystack, startPos)
-	}
-
-	// With 1-byte match delay, start states are never match states.
-
-	end := len(haystack)
-	pos := startPos
-	lastMatch := -1
-
-	sid := startState.id
-	ft := cache.flatTrans
-	stride := cache.stride
-
-	if len(ft) > 0 {
-		_ = ft[len(ft)-1]
-	}
-
-	canUnroll := !d.hasWordBoundary
-	ftLen := len(ft)
-	hasPre := d.prefilter != nil
-
-	for pos < end {
-		// === 4x UNROLLED FAST PATH ===
-		// With match delay, tagged states (including match, start) break to slow path.
-		if canUnroll && pos+3 < end {
-			if sid.Offset()+stride > ftLen {
-				goto searchFirstSlowPath
-			}
-			// Transition 1
-			n1 := ft[sid.Offset()+int(d.byteToClass(haystack[pos]))]
-			if n1.IsTagged() {
-				goto searchFirstSlowPath
-			}
-			pos++
-			if pos+2 >= end {
-				sid = n1
-				goto searchFirstSlowPath
-			}
-
-			// Transition 2
-			n2 := ft[n1.Offset()+int(d.byteToClass(haystack[pos]))]
-			if n2.IsTagged() {
-				sid = n1
-				goto searchFirstSlowPath
-			}
-			pos++
-			if pos+1 >= end {
-				sid = n2
-				goto searchFirstSlowPath
-			}
-
-			// Transition 3
-			n3 := ft[n2.Offset()+int(d.byteToClass(haystack[pos]))]
-			if n3.IsTagged() {
-				sid = n2
-				goto searchFirstSlowPath
-			}
-			pos++
-
-			// Transition 4
-			n4 := ft[n3.Offset()+int(d.byteToClass(haystack[pos]))]
-			if n4.IsTagged() {
-				sid = n3
-				goto searchFirstSlowPath
-			}
-			pos++
-			sid = n4
-
-			continue
-		}
-
-	searchFirstSlowPath:
-		if pos >= end {
-			break
-		}
-
-		// Start state prefilter skip-ahead (Rust find_fwd_imp).
-		if sid.IsStartTag() && hasPre && lastMatch < 0 && pos > startPos {
-			candidate := d.prefilter.Find(haystack, pos)
-			if candidate == -1 {
-				return lastMatch
-			}
-			if candidate > pos {
-				pos = candidate
-				newStart := d.getStartStateForUnanchored(cache, haystack, pos)
-				if newStart == nil {
-					return d.nfaFallback(cache, haystack, startPos)
-				}
-				sid = newStart.id
-				ft = cache.flatTrans
-				ftLen = len(ft)
-				continue
-			}
-		}
-
-		if d.hasWordBoundary {
-			st := cache.getState(sid)
-			if st != nil && st.checkWordBoundaryFast(haystack[pos]) {
-				return pos
-			}
-		}
-
-		classIdx := int(d.byteToClass(haystack[pos]))
-		offset := sid.Offset() + classIdx
-
-		var nextID StateID
-		if offset < ftLen {
-			nextID = ft[offset]
-		} else {
-			nextID = InvalidState
-		}
-
-		switch nextID {
-		case InvalidState:
-			currentState := cache.getState(sid)
-			if currentState == nil {
-				return d.nfaFallback(cache, haystack, startPos)
-			}
-			nextState, err := d.determinize(cache, currentState, haystack[pos])
-			if err != nil {
-				return d.nfaFallback(cache, haystack, startPos)
-			}
-			if nextState == nil {
-				return lastMatch
-			}
-			sid = nextState.id
-			ft = cache.flatTrans
-			ftLen = len(ft)
-		case DeadState:
-			return lastMatch
-		case QuitState:
-			return d.nfaFallback(cache, haystack, startPos)
-		default:
-			sid = nextID
-		}
-
-		// 1-byte match delay: check after transition, before pos advance.
-		// For leftmost-first (searchFirstAt), return immediately on first match.
-		// The match delay ensures pos is the correct exclusive end.
-		if cache.IsMatchState(sid) {
-			return pos
-		}
-
-		pos++
-	}
-
-	// EOI: truncated UTF-8 at end → PikeVM fallback
-	if d.needsEOIFallback(cache, sid) {
-		return d.nfaFallback(cache, haystack, startPos)
-	}
-	eoi := cache.getState(sid)
-	if eoi != nil && d.checkEOIMatch(eoi) {
-		return len(haystack)
-	}
-
-	return lastMatch
+	return d.searchForward(cache, haystack, at, at, true)
 }
 
 // IsMatch returns true if the pattern matches anywhere in the haystack.
@@ -542,813 +245,170 @@ func (d *DFA) searchFirstAt(cache *DFACache, haystack []byte, startPos int) int 
 //	    fmt.Println("Pattern matches!")
 //	}
 func (d *DFA) IsMatch(cache *DFACache, haystack []byte) bool {
-	if len(haystack) == 0 {
-		return d.matchesEmpty(cache)
-	}
-
-	// With tagged start states, searchEarliestMatch handles prefilter correctly:
-	// start-tagged states always enter slow path where prefilter skip-ahead
-	// runs only at start states — no O(n^2) on start state self-loop.
-	// This replaces the separate isMatchWithPrefilter path.
-	return d.searchEarliestMatch(cache, haystack, 0)
+	return d.searchForward(cache, haystack, 0, 0, true) >= 0
 }
 
-// IsMatchAt returns true if the pattern matches anywhere in haystack[at:].
-// Uses early termination: returns as soon as any match state is reached.
-// This is O(k) where k is the distance to the first match, vs FindAt's O(n)
-// which always scans for the longest match.
+// IsMatchAt reports whether there is a match starting at or after at.
 func (d *DFA) IsMatchAt(cache *DFACache, haystack []byte, at int) bool {
-	if at >= len(haystack) {
-		if at == len(haystack) {
-			return d.matchesEmpty(cache)
-		}
-		return false
-	}
-
-	return d.searchEarliestMatch(cache, haystack, at)
+	return d.searchForward(cache, haystack, at, at, true) >= 0
 }
 
-// searchEarliestMatch performs DFA search with early termination.
-// Returns true as soon as any match state is reached.
-// This is faster than searchAt because it doesn't track match positions
-// or enforce leftmost-longest semantics.
-func (d *DFA) searchEarliestMatch(cache *DFACache, haystack []byte, startPos int) bool { //nolint:funlen,maintidx // DFA search with 4x unrolling
-	if startPos > len(haystack) {
-		return false
-	}
-
-	// Fast path: for anchored patterns (^...), only try from position 0.
-	// Patterns like ^foo can never match at position > 0.
-	if d.isAlwaysAnchored && startPos > 0 {
-		return false
-	}
-
-	// Get context-aware start state
-	currentState := d.getStartStateForUnanchored(cache, haystack, startPos)
-	if currentState == nil {
-		// Fallback to NFA using SearchAt to preserve absolute positions
-		start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-		return matched && start >= 0 && end >= start
-	}
-
-	// With 1-byte match delay, start states are never match states.
-
-	// Determine if 4x unrolling can be used.
-	canUnroll := !d.hasWordBoundary
-
-	endPos := len(haystack)
-	pos := startPos
-
-	// Hot loop: flat transition table (Rust approach).
-	// Work with state ID only — no *State pointer chase in fast path.
-	sid := currentState.id
-	ft := cache.flatTrans
-	stride := cache.stride
-	ftLen := len(ft)
-
-	// Bounds hint for compiler — eliminates repeated len checks in loop.
-	if ftLen > 0 {
-		_ = ft[ftLen-1]
-	}
-
-	hasPre := d.prefilter != nil
-
-	for pos < endPos {
-		// === 4x UNROLLED FAST PATH (earliest match) ===
-		// For IsMatch(), we return true on ANY match, so no leftmost-longest tracking.
-		// This is even simpler than searchAt: just check isMatch after each transition.
-		if canUnroll && pos+3 < endPos {
-			// Check acceleration on slow→fast transition (once per entry).
-			accelState := cache.getState(sid)
-			if accelState != nil && accelState.IsAccelerable() {
-				goto earliestSlowPath
-			}
-
-			// Bounds hint for 4x unrolled transitions
-			if sid.Offset()+stride > ftLen {
-				goto earliestSlowPath
-			}
-
-			// Transition 1
-			n1 := ft[sid.Offset()+int(d.byteToClass(haystack[pos]))]
-			if n1.IsTagged() {
-				if n1.IsMatchTag() {
-					return true
-				}
-				goto earliestSlowPath
-			}
-			pos++
-
-			if pos+2 >= endPos {
-				sid = n1
-				goto earliestSlowPath
-			}
-
-			// Transition 2
-			n2 := ft[n1.Offset()+int(d.byteToClass(haystack[pos]))]
-			if n2.IsTagged() {
-				if n2.IsMatchTag() {
-					return true
-				}
-				sid = n1
-				goto earliestSlowPath
-			}
-			pos++
-
-			if pos+1 >= endPos {
-				sid = n2
-				goto earliestSlowPath
-			}
-
-			// Transition 3
-			n3 := ft[n2.Offset()+int(d.byteToClass(haystack[pos]))]
-			if n3.IsTagged() {
-				if n3.IsMatchTag() {
-					return true
-				}
-				sid = n2
-				goto earliestSlowPath
-			}
-			pos++
-
-			// Transition 4
-			n4 := ft[n3.Offset()+int(d.byteToClass(haystack[pos]))]
-			if n4.IsTagged() {
-				if n4.IsMatchTag() {
-					return true
-				}
-				sid = n3
-				goto earliestSlowPath
-			}
-			pos++
-			sid = n4
-
-			continue
-		}
-
-	earliestSlowPath:
-		// === SINGLE-BYTE SLOW PATH ===
-		if pos >= endPos {
-			break
-		}
-
-		// Start state prefilter skip-ahead (Rust find_fwd_imp:232-261).
-		// Start-tagged states ALWAYS enter slow path (never unrolled fast path),
-		// so prefilter check happens only here — no O(n^2) on start state self-loop.
-		if sid.IsStartTag() {
-			if hasPre && pos > startPos {
-				candidate := d.prefilter.Find(haystack, pos)
-				if candidate == -1 {
-					return false
-				}
-				if candidate > pos {
-					pos = candidate
-					newStart := d.getStartStateForUnanchored(cache, haystack, pos)
-					if newStart == nil {
-						start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-						return matched && start >= 0 && end >= start
-					}
-					sid = newStart.id
-					ft = cache.flatTrans
-					ftLen = len(ft)
-					continue
-				}
-			}
-			// Start state fast transition: skip getState/acceleration.
-			classIdx := int(d.byteToClass(haystack[pos]))
-			offset := sid.Offset() + classIdx
-			if offset < ftLen {
-				nextID := ft[offset]
-				if !nextID.IsTagged() {
-					sid = nextID
-					pos++
-					if cache.IsMatchState(sid) {
-						return true
-					}
-					continue
-				}
-			}
-			// Tagged (Invalid/Dead/Quit): fall through to full slow path
-		}
-
-		// Try lazy acceleration detection if not yet checked
-		currentState = cache.getState(sid)
-		if currentState == nil {
-			start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-			return matched && start >= 0 && end >= start
-		}
-		d.tryDetectAccelerationWithCache(currentState, cache)
-
-		// State acceleration: if current state is accelerable, use SIMD to skip ahead
-		if exitBytes := currentState.AccelExitBytes(); len(exitBytes) > 0 {
-			nextPos := d.accelerate(haystack, pos, exitBytes)
-			if nextPos == -1 {
-				// No exit byte found - can't match
-				return false
-			}
-			// Skip to the exit byte position
-			pos = nextPos
-		}
-
-		b := haystack[pos]
-
-		// Check if word boundary would result in a match BEFORE consuming the byte.
-		// O(1) word boundary match check using pre-computed flags (was 30% CPU).
-		// matchAtWordBoundary/matchAtNonWordBoundary computed during determinize.
-		if d.hasWordBoundary && currentState.checkWordBoundaryFast(b) {
-			return true
-		}
-
-		// Flat table lookup for transition
-		classIdx := int(d.byteToClass(b))
-		offset := sid.Offset() + classIdx
-
-		var nextID StateID
-		if offset < ftLen {
-			nextID = ft[offset]
-		} else {
-			nextID = InvalidState
-		}
-
-		switch nextID {
-		case InvalidState:
-			// Determinize on demand
-			nextState, err := d.determinize(cache, currentState, b)
-			if err != nil {
-				start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-				return matched && start >= 0 && end >= start
-			}
-			if nextState == nil {
-				goto earliestPreSkip
-			}
-			sid = nextState.id
-			ft = cache.flatTrans
-			ftLen = len(ft)
-
-		case DeadState:
-			goto earliestPreSkip
-
-		case QuitState:
-			start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-			return matched && start >= 0 && end >= start
-
-		default:
-			sid = nextID
-		}
-
-		pos++
-
-		// Early termination: return true immediately on any match
-		if cache.IsMatchState(sid) {
-			return true
-		}
-		continue
-
-	earliestPreSkip:
-		// Dead state with prefilter: advance past failed byte, find next candidate.
-		// Without prefilter: dead = no match.
-		if !hasPre {
-			return false
-		}
-		pos++
-		if pos >= endPos {
-			return false
-		}
-		candidate := d.prefilter.Find(haystack, pos)
-		if candidate == -1 {
-			return false
-		}
-		pos = candidate
-		newStart := d.getStartStateForUnanchored(cache, haystack, pos)
-		if newStart == nil {
-			start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-			return matched && start >= 0 && end >= start
-		}
-		sid = newStart.id
-		ft = cache.flatTrans
-		ftLen = len(ft)
-	}
-
-	// Reached end of input without finding a match in the loop.
-	if d.needsEOIFallback(cache, sid) {
-		start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-		return matched && start >= 0 && end >= start
-	}
-	eoi := cache.getState(sid)
-	return eoi != nil && d.checkEOIMatch(eoi)
-}
-
-// searchEarliestMatchAnchored performs ANCHORED DFA search with early termination.
-// Unlike searchEarliestMatch, this requires the match to START exactly at startPos.
-// This is critical for prefilter verification - we need to confirm the match
-// actually starts at the candidate position, not somewhere after it.
-//
-// Issue #105: Using unanchored search for prefilter verification caused
-// catastrophic slowdown because it would re-scan from candidate to end.
+// searchEarliestMatchAnchored checks for a match starting exactly at startPos.
 func (d *DFA) searchEarliestMatchAnchored(cache *DFACache, haystack []byte, startPos int) bool {
-	if startPos > len(haystack) {
-		return false
-	}
-
-	// Get ANCHORED start state (requires match to start exactly at startPos)
-	currentState := d.getStartState(cache, haystack, startPos, true)
-	if currentState == nil {
-		// Fallback to NFA with anchored search
-		start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-		// For anchored: match must start exactly at startPos
-		return matched && start == startPos && end >= start
-	}
-
-	// With 1-byte match delay, start states are never match states.
-
-	sid := currentState.id
-	ft := cache.flatTrans
-	ftLen := len(ft)
-
-	for pos := startPos; pos < len(haystack); pos++ {
-		b := haystack[pos]
-
-		if d.hasWordBoundary {
-			st := cache.getState(sid)
-			if st != nil && st.checkWordBoundaryFast(b) {
-				return true
-			}
-		}
-
-		classIdx := int(d.byteToClass(b))
-		offset := sid.Offset() + classIdx
-
-		var nextID StateID
-		if offset < ftLen {
-			nextID = ft[offset]
-		} else {
-			nextID = InvalidState
-		}
-
-		switch nextID {
-		case InvalidState:
-			currentState = cache.getState(sid)
-			if currentState == nil {
-				start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-				return matched && start == startPos && end >= start
-			}
-			nextState, err := d.determinize(cache, currentState, b)
-			if err != nil {
-				if isCacheCleared(err) {
-					currentState = d.getStartState(cache, haystack, pos, true)
-					if currentState == nil {
-						start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-						return matched && start == startPos && end >= start
-					}
-					sid = currentState.id
-					ft = cache.flatTrans
-					ftLen = len(ft)
-					pos--
-					continue
-				}
-				start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-				return matched && start == startPos && end >= start
-			}
-			if nextState == nil {
-				return false
-			}
-			sid = nextState.id
-			ft = cache.flatTrans
-			ftLen = len(ft)
-
-		case DeadState:
-			return false
-
-		case QuitState:
-			start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-			return matched && start == startPos && end >= start
-
-		default:
-			sid = nextID
-		}
-
-		// 1-byte match delay: return true on any match state
-		if cache.IsMatchState(sid) {
-			return true
-		}
-	}
-
-	if d.needsEOIFallback(cache, sid) {
-		start, end, matched := d.fallbackPikeVM(cache).SearchAt(haystack, startPos)
-		return matched && start == startPos && end >= start
-	}
-	eoi := cache.getState(sid)
-	return eoi != nil && d.checkEOIMatch(eoi)
+	return d.searchAnchored(cache, haystack, startPos, true) >= 0
 }
 
-// findWithPrefilterAt searches using prefilter to accelerate unanchored search.
-// This is used by FindAt to correctly handle anchors when searching from non-zero positions.
-func (d *DFA) findWithPrefilterAt(cache *DFACache, haystack []byte, startAt int) int { //nolint:funlen // prefilter search with cache-clear handling needs multi-path logic
-	// If prefilter is complete, its match is the final match
-	if d.prefilter.IsComplete() {
-		return d.prefilter.Find(haystack, startAt)
-	}
-
-	// Initial prefilter scan to find first candidate
+// findWithPrefilterAt can skip to the first candidate, but fallbacks must
+// still search the original window, including its look-behind context.
+func (d *DFA) findWithPrefilterAt(cache *DFACache, haystack []byte, startAt int) int {
 	candidate := d.prefilter.Find(haystack, startAt)
-	if candidate == -1 {
+	if candidate == -1 || d.prefilter.IsComplete() {
+		return candidate
+	}
+	return d.searchForward(cache, haystack, startAt, candidate, false)
+}
+
+// searchForward is the unanchored loop shared by Find, SearchAt and the
+// early-exit searches. Only determinize resolves assertions. A tagged
+// transition reports a match at pos, before the byte that resolved it.
+func (d *DFA) searchForward(cache *DFACache, haystack []byte, startAt, pos int, earliest bool) int {
+	if pos > len(haystack) || (d.isAlwaysAnchored && pos > 0) {
 		return -1
 	}
-	pos := candidate
-
-	// Get start state based on look-behind context at candidate position
-	currentState := d.getStartStateForUnanchored(cache, haystack, pos)
-	if currentState == nil {
-		return d.nfaFallback(cache, haystack, 0)
+	start := d.getStartStateForUnanchored(cache, haystack, pos)
+	if start == nil {
+		return d.nfaFallback(cache, haystack, startAt)
 	}
 
-	// Track last match position for leftmost-longest semantics
-	lastMatch := -1
-	// With 1-byte match delay, start states are never match states.
-
-	sid := currentState.id
+	sid := start.id
 	ft := cache.flatTrans
-	ftLen := len(ft)
+	lastMatch := -1
+	first := pos
+	hasPre := d.prefilter != nil
 
 	for pos < len(haystack) {
-		// Start state prefilter skip-ahead (Rust find_fwd_imp).
-		if sid.IsStartTag() && lastMatch < 0 && pos > startAt {
-			candidate = d.prefilter.Find(haystack, pos)
-			if candidate == -1 {
+		// Only a true restart can skip input. Once a match is pending,
+		// higher-priority threads must be allowed to extend it.
+		if hasPre && sid.IsStartTag() && lastMatch < 0 && pos > first {
+			pos, sid = d.nextCandidate(cache, haystack, pos, sid)
+			if pos < 0 {
 				return -1
 			}
-			if candidate > pos {
-				pos = candidate
-				newStart := d.getStartStateForUnanchored(cache, haystack, pos)
-				if newStart == nil {
-					return d.nfaFallback(cache, haystack, 0)
-				}
-				sid = newStart.id
-				ft = cache.flatTrans
-				ftLen = len(ft)
-				continue
+			if sid == InvalidState {
+				return d.nfaFallback(cache, haystack, startAt)
 			}
-		}
-
-		if d.hasWordBoundary {
-			st := cache.getState(sid)
-			if st != nil && d.checkWordBoundaryMatch(st, haystack[pos]) {
-				return pos
-			}
-		}
-
-		classIdx := int(d.byteToClass(haystack[pos]))
-		offset := sid.Offset() + classIdx
-		var nextID StateID
-		if offset < ftLen {
-			nextID = ft[offset]
-		} else {
-			nextID = InvalidState
-		}
-
-		switch nextID {
-		case InvalidState:
-			currentState = cache.getState(sid)
-			if currentState == nil {
-				return d.nfaFallback(cache, haystack, 0)
-			}
-			nextState, err := d.determinize(cache, currentState, haystack[pos])
-			if err != nil {
-				if isCacheCleared(err) {
-					newStart := d.getStartStateForUnanchored(cache, haystack, pos)
-					if newStart == nil {
-						return d.nfaFallback(cache, haystack, 0)
-					}
-					sid = newStart.id
-					ft = cache.flatTrans
-					ftLen = len(ft)
-					continue
-				}
-				return d.nfaFallback(cache, haystack, 0)
-			}
-			if nextState == nil {
-				// Dead state — prefilter skip
-				if lastMatch != -1 {
-					return lastMatch
-				}
-				pos++
-				candidate = d.prefilter.Find(haystack, pos)
-				if candidate == -1 {
-					return -1
-				}
-				pos = candidate
-				newStart := d.getStartStateForUnanchored(cache, haystack, pos)
-				if newStart == nil {
-					return d.nfaFallback(cache, haystack, 0)
-				}
-				sid = newStart.id
-				ft = cache.flatTrans
-				ftLen = len(ft)
-				lastMatch = -1
-				continue
-			}
-			sid = nextState.id
 			ft = cache.flatTrans
-			ftLen = len(ft)
-
-		case DeadState:
-			if lastMatch != -1 {
-				return lastMatch
-			}
-			pos++
-			candidate = d.prefilter.Find(haystack, pos)
-			if candidate == -1 {
-				return -1
-			}
-			pos = candidate
-			newStart := d.getStartStateForUnanchored(cache, haystack, pos)
-			if newStart == nil {
-				return d.nfaFallback(cache, haystack, 0)
-			}
-			sid = newStart.id
-			ft = cache.flatTrans
-			ftLen = len(ft)
-			lastMatch = -1
-			continue
-
-		case QuitState:
-			return d.nfaFallback(cache, haystack, 0)
-
-		default:
-			sid = nextID
 		}
 
-		// 1-byte match delay: check after transition, before pos advance
-		if cache.IsMatchState(sid) {
-			lastMatch = pos
+		if len(haystack)-pos >= 4 && !sid.IsMatchTag() {
+			pos, sid = d.advanceCached(ft, haystack, pos, sid)
+			if pos == len(haystack) {
+				break
+			}
 		}
 
-		pos++
-	}
-
-	// EOI: truncated UTF-8 at end → PikeVM fallback
-	if d.needsEOIFallback(cache, sid) {
-		return d.nfaFallback(cache, haystack, 0)
-	}
-	eoi := cache.getState(sid)
-	if eoi != nil && d.checkEOIMatch(eoi) {
-		return len(haystack)
-	}
-
-	return lastMatch
-}
-
-// isCacheCleared checks if an error from determinize() is the cache-cleared signal.
-// When true, the search loop must re-obtain the current state from the start state
-// at the current position and continue searching.
-func isCacheCleared(err error) bool {
-	if err == nil {
-		return false
-	}
-	var dfaErr *DFAError
-	if errors.As(err, &dfaErr) {
-		return dfaErr.Kind == CacheCleared
-	}
-	return false
-}
-
-// searchAt attempts to find a match starting at the given position.
-// Returns the end position of the leftmost-longest match, or -1 if no match.
-//
-// This is the core DFA search algorithm with lazy determinization.
-// Uses leftmost-longest semantics: find the earliest match start, then extend greedily.
-//
-// The search loop uses 4x loop unrolling for throughput: when conditions allow,
-// 4 state transitions are batched together with special-state checking deferred
-// to after the batch. This reduces branch overhead by ~75% in the hot path.
-// The technique is inspired by the Rust regex crate's DFA search (search.rs).
-//
-// The unrolled loop activates when:
-//   - No word boundary assertions in the pattern (avoids per-byte boundary checks)
-//   - No committed match yet (leftmost-longest tracking needs per-byte granularity once committed)
-//   - Current state is not accelerable (SIMD acceleration is a separate, more powerful optimization)
-//   - At least 4 bytes remain in the input
-//
-// When any of these conditions are not met, the search falls back to the
-// single-byte loop that handles all edge cases correctly.
-func (d *DFA) searchAt(cache *DFACache, haystack []byte, startPos int) int { //nolint:funlen,maintidx // DFA search with 4x unrolling is inherently complex
-	if startPos > len(haystack) {
-		return -1
-	}
-
-	// Fast path: for anchored patterns (^...), only try from position 0.
-	if d.isAlwaysAnchored && startPos > 0 {
-		return -1
-	}
-
-	// Get appropriate start state based on look-behind context
-	currentState := d.getStartStateForUnanchored(cache, haystack, startPos)
-	if currentState == nil {
-		return d.nfaFallback(cache, haystack, startPos)
-	}
-
-	// Track last match position for leftmost-longest semantics.
-	// With 1-byte match delay, start states are never match states.
-	lastMatch := -1
-
-	// Determine if the 4x unrolled fast path can be used.
-	canUnroll := !d.hasWordBoundary
-
-	end := len(haystack)
-	pos := startPos
-
-	// Hot loop: flat transition table (Rust approach).
-	sid := currentState.id
-	ft := cache.flatTrans
-	stride := cache.stride
-	ftLen := len(ft)
-
-	// Bounds hint for compiler
-	if ftLen > 0 {
-		_ = ft[ftLen-1]
-	}
-
-	hasPre := d.prefilter != nil
-
-	for pos < end {
-		// === 4x UNROLLED FAST PATH ===
-		// Process 4 transitions per iteration when conditions allow.
-		// With match delay, match states break out of the unrolled loop
-		// to the slow path for proper handling.
-		// Start-tagged states also break to slow path for prefilter skip-ahead.
-		if canUnroll && pos+3 < end {
-			// Check acceleration on slow->fast transition
-			accelState := cache.getState(sid)
-			if accelState != nil && accelState.IsAccelerable() {
-				goto slowPath
+		if !sid.IsTagged() && !d.hasWordBoundary {
+			pos = d.accelerateState(cache, sid, haystack, pos)
+			if pos < 0 {
+				break
 			}
-
-			// Bounds hint for 4x unrolled transitions
-			if sid.Offset()+stride > ftLen {
-				goto slowPath
-			}
-
-			// Transition 1
-			n1 := ft[sid.Offset()+int(d.byteToClass(haystack[pos]))]
-			if n1.IsTagged() {
-				goto slowPath
-			}
-			pos++
-			if pos+2 >= end {
-				sid = n1
-				goto slowPath
-			}
-
-			// Transition 2
-			n2 := ft[n1.Offset()+int(d.byteToClass(haystack[pos]))]
-			if n2.IsTagged() {
-				sid = n1
-				goto slowPath
-			}
-			pos++
-			if pos+1 >= end {
-				sid = n2
-				goto slowPath
-			}
-
-			// Transition 3
-			n3 := ft[n2.Offset()+int(d.byteToClass(haystack[pos]))]
-			if n3.IsTagged() {
-				sid = n2
-				goto slowPath
-			}
-			pos++
-
-			// Transition 4
-			n4 := ft[n3.Offset()+int(d.byteToClass(haystack[pos]))]
-			if n4.IsTagged() {
-				sid = n3
-				goto slowPath
-			}
-			pos++
-			sid = n4
-
-			continue
-		}
-
-	slowPath:
-		if pos >= end {
-			break
-		}
-
-		// Start state prefilter skip-ahead (Rust find_fwd_imp:232-261).
-		// Start-tagged states always enter slow path, enabling prefilter
-		// check only here — no O(n^2) on start state self-loop.
-		if sid.IsStartTag() {
-			if hasPre && lastMatch < 0 && pos > startPos {
-				candidate := d.prefilter.Find(haystack, pos)
-				if candidate == -1 {
-					return lastMatch
-				}
-				if candidate > pos {
-					pos = candidate
-					newStart := d.getStartStateForUnanchored(cache, haystack, pos)
-					if newStart == nil {
-						return d.nfaFallback(cache, haystack, startPos)
-					}
-					sid = newStart.id
-					ft = cache.flatTrans
-					ftLen = len(ft)
-					continue
-				}
-			}
-			// Start state fast transition: skip getState/acceleration (start is never
-			// accelerable). Do direct flatTrans lookup — same cost as searchFirstAt.
-			classIdx := int(d.byteToClass(haystack[pos]))
-			offset := sid.Offset() + classIdx
-			if offset < ftLen {
-				nextID := ft[offset]
-				if !nextID.IsTagged() {
-					sid = nextID
-					if cache.IsMatchState(sid) {
-						lastMatch = pos
-					}
-					pos++
-					continue
-				}
-			}
-			// Tagged (Invalid/Dead/Quit): fall through to full slow path
-		}
-
-		// Resolve State for slow path (acceleration, word boundary, determinize).
-		currentState = cache.getState(sid)
-		if currentState == nil {
-			return d.nfaFallback(cache, haystack, startPos)
-		}
-		d.tryDetectAccelerationWithCache(currentState, cache)
-
-		if exitBytes := currentState.AccelExitBytes(); len(exitBytes) > 0 {
-			nextPos := d.accelerate(haystack, pos, exitBytes)
-			if nextPos == -1 {
-				return lastMatch
-			}
-			pos = nextPos
 		}
 
 		b := haystack[pos]
-
-		if d.hasWordBoundary && d.checkWordBoundaryMatch(currentState, b) {
-			return pos
-		}
-
-		// Flat table lookup for transition
-		classIdx := int(d.byteToClass(b))
-		offset := sid.Offset() + classIdx
-
-		var nextID StateID
-		if offset < ftLen {
-			nextID = ft[offset]
-		} else {
-			nextID = InvalidState
-		}
-
-		switch nextID {
-		case InvalidState:
-			nextState, err := d.determinize(cache, currentState, b)
-			if err != nil {
-				return d.nfaFallback(cache, haystack, startPos)
-			}
-			if nextState == nil {
-				return lastMatch
-			}
-			sid = nextState.id
+		next := ft[sid.Offset()+int(d.byteToClass(b))]
+		if next == InvalidState {
+			next = d.buildTransition(cache, sid, b)
 			ft = cache.flatTrans
-			ftLen = len(ft)
+		}
+		switch next {
+		case QuitState:
+			return d.nfaFallback(cache, haystack, startAt)
 		case DeadState:
 			return lastMatch
-		case QuitState:
-			return d.nfaFallback(cache, haystack, startPos)
-		default:
-			sid = nextID
 		}
-
-		// 1-byte match delay: check AFTER transition, BEFORE pos advance.
-		// With delay, match tag means previous state had NFA match.
-		// Exclusive match end = pos (the consumed byte index), because delay
-		// already shifts by 1 byte.
-		// Rust: mat = Some(HalfMatch::new(pattern, at)) — at is byte index.
-		if cache.IsMatchState(sid) {
+		if next.IsMatchTag() {
+			if earliest {
+				return pos
+			}
 			lastMatch = pos
 		}
-
-		pos++
+		sid, pos = next, pos+1
 	}
 
-	// EOI: truncated UTF-8 at end → PikeVM fallback
 	if d.needsEOIFallback(cache, sid) {
-		return d.nfaFallback(cache, haystack, startPos)
+		return d.nfaFallback(cache, haystack, startAt)
 	}
-	eoi := cache.getState(sid)
-	if eoi != nil && d.checkEOIMatch(eoi) {
+	if d.checkEOIMatch(cache.getState(sid)) {
 		return len(haystack)
 	}
-
 	return lastMatch
+}
+
+// nextCandidate refreshes the look-behind context only when skipping bytes.
+func (d *DFA) nextCandidate(cache *DFACache, haystack []byte, pos int, sid StateID) (int, StateID) {
+	candidate := d.prefilter.Find(haystack, pos)
+	if candidate <= pos {
+		return candidate, sid
+	}
+	start := d.getStartStateForUnanchored(cache, haystack, candidate)
+	if start == nil {
+		return candidate, InvalidState
+	}
+	return candidate, start.id
+}
+
+// advanceCached batches four ordinary transitions until a tagged one needs
+// attention. Every registered state has a full row, including after a reset.
+func (d *DFA) advanceCached(ft []StateID, haystack []byte, pos int, sid StateID) (int, StateID) {
+	for len(haystack)-pos >= 4 {
+		n1 := ft[sid.Offset()+int(d.byteToClass(haystack[pos]))]
+		if n1.IsTagged() {
+			return pos, sid
+		}
+		n2 := ft[n1.Offset()+int(d.byteToClass(haystack[pos+1]))]
+		if n2.IsTagged() {
+			return pos + 1, n1
+		}
+		n3 := ft[n2.Offset()+int(d.byteToClass(haystack[pos+2]))]
+		if n3.IsTagged() {
+			return pos + 2, n2
+		}
+		n4 := ft[n3.Offset()+int(d.byteToClass(haystack[pos+3]))]
+		if n4.IsTagged() {
+			return pos + 3, n3
+		}
+		sid, pos = n4, pos+4
+	}
+	return pos, sid
+}
+
+func (d *DFA) accelerateState(cache *DFACache, sid StateID, haystack []byte, pos int) int {
+	current := cache.getState(sid)
+	if current == nil {
+		return pos
+	}
+	d.tryDetectAccelerationWithCache(current, cache)
+	if exits := current.AccelExitBytes(); len(exits) > 0 {
+		return d.accelerate(haystack, pos, exits)
+	}
+	return pos
+}
+
+// buildTransition represents a cache miss with the same tags as a hit.
+// Errors, including cache clears, must leave the DFA for this search.
+func (d *DFA) buildTransition(cache *DFACache, sid StateID, b byte) StateID {
+	current := cache.getState(sid)
+	if current == nil {
+		return QuitState
+	}
+	next, err := d.determinize(cache, current, b)
+	if err != nil {
+		return QuitState
+	}
+	if next == nil {
+		return DeadState
+	}
+	return next.id
 }
 
 // determinize creates a new DFA state for the given state + input byte.
@@ -1362,14 +422,8 @@ func (d *DFA) searchAt(cache *DFACache, haystack []byte, startPos int) int { //n
 //  5. Add transition to current state
 //
 // Returns (nil, nil) if no transition is possible (dead state).
-// Returns (nil, errCacheCleared) if cache was cleared and rebuilt.
-//
-//	The caller must re-obtain the current state from the start state
-//	at the current position and continue searching.
-//
-// Returns (nil, error) if cache is full AND max clears exceeded,
-//
-//	or if determinization limit exceeded.
+// On any error, including a cache clear, callers must fall back from the
+// original search offset. A fresh start at the current byte loses the prefix.
 func (d *DFA) determinize(cache *DFACache, current *State, b byte) (*State, error) {
 	// UTF-8 validator product: track validator state for every byte when
 	// the NFA has LookInvalidUTF8. The validator must see ALL bytes —
@@ -1395,33 +449,21 @@ func (d *DFA) determinize(cache *DFACache, current *State, b byte) (*State, erro
 	// The actual byte value is still used for NFA move operations
 	classIdx := d.byteToClass(b)
 
-	// Look-ahead re-computation (Rust determinize mod.rs:131-212):
-	// Before checking for matches, resolve look-ahead assertions that depend
-	// on the current input byte. When input is '\n', EndLine ($) is satisfied
-	// for the CURRENT state, unlocking paths through $ assertions.
-	// This re-runs epsilon closure on the current state's NFA IDs with the
-	// new look-ahead, potentially adding Match states behind $ assertions.
-	currentNFAStates := current.NFAStates()
-	if d.hasEndLine && b == '\n' {
-		currentNFAStates = builder.epsilonClosure(currentNFAStates, LookEndLine)
+	// Resolve all assertions at the source position before deciding which
+	// threads can step. A boundary match uses the same one-byte delay and
+	// priority as an unconditional match. Cache hits need no extra checks.
+	look := current.lookBehind
+	if d.hasWordBoundary {
+		look |= wordLook(current.IsFromWord() != isWordByte(b))
 	}
-
-	// 1-byte match delay (Rust determinize mod.rs:254-286):
-	// Check if source (current) state's NFA states contain a match state.
-	// The NEW DFA state will be tagged as match if the OLD state had NFA match.
-	// This delays match reporting by 1 byte, enabling correct look-around (^, $, \b).
-	sourceHasMatch := builder.containsMatchState(currentNFAStates)
-
-	// Compute next NFA state set via move operation WITH word context.
-	// Leftmost-first (Rust determinize::next mod.rs:284):
-	// When source has NFA match AND BreakAtMatch is enabled, stop iterating
-	// at the first Match state. States after Match (prefix restarts) are not
-	// processed, causing the DFA to reach dead state with the committed match.
-	// BreakAtMatch is disabled for reverse DFAs to allow finding leftmost start.
-	breakAtMatch := sourceHasMatch && d.config.BreakAtMatch
-	nextNFAStates := builder.moveWithWordContextBreak(currentNFAStates, b, current.IsFromWord(), breakAtMatch)
-
-	isMatch := sourceHasMatch
+	if d.hasEndLine && b == '\n' {
+		look |= LookEndLine
+	}
+	states := current.NFAStates()
+	if look != LookNone {
+		states = builder.epsilonClosure(states, look)
+	}
+	nextNFAStates, isMatch := builder.moveResolved(states, b, d.config.BreakAtMatch)
 
 	// No transitions on this byte → dead state (or dead-end match state)
 	if len(nextNFAStates) == 0 && !isMatch {
@@ -1447,8 +489,11 @@ func (d *DFA) determinize(cache *DFACache, current *State, b byte) (*State, erro
 	// needs to know what byte got us there (for the next transition's word boundary check)
 	nextIsFromWord := isWordByte(b)
 
-	// Compute state key INCLUDING word context, match delay, and validator state.
-	key := ComputeStateKeyFull(nextNFAStates, nextIsFromWord, isMatch, nextValidatorState)
+	var lookBehind LookSet
+	if d.hasWordBoundary && b == '\n' {
+		lookBehind = LookStartLine
+	}
+	key := orderedStateKey(nextNFAStates, nextIsFromWord, isMatch, nextValidatorState, lookBehind)
 
 	// Check if state already exists in cache
 	if existing, ok := cache.Get(key); ok {
@@ -1458,32 +503,25 @@ func (d *DFA) determinize(cache *DFACache, current *State, b byte) (*State, erro
 		return existing, nil
 	}
 
-	// Create new DFA state with word context and compressed alphabet stride
-	newState := NewStateWithStride(InvalidState, nextNFAStates, isMatch, nextIsFromWord, d.AlphabetLen())
-	newState.validatorState = nextValidatorState
-
-	// Pre-compute word boundary match flags to avoid per-byte checkWordBoundaryMatch.
-	// This eliminates the expensive Builder + resolveWordBoundaries call in the hot loop.
-	if d.hasWordBoundary && !isMatch {
-		// Check: would resolving \b (word boundary satisfied) produce a match?
-		wbStates := builder.resolveWordBoundaries(nextNFAStates, true)
-		newState.matchAtWordBoundary = builder.containsMatchState(wbStates)
-		// Check: would resolving \B (word boundary NOT satisfied) produce a match?
-		nwbStates := builder.resolveWordBoundaries(nextNFAStates, false)
-		newState.matchAtNonWordBoundary = builder.containsMatchState(nwbStates)
+	// The move already produced a private copy in priority order.
+	newState := &State{
+		id:             InvalidState,
+		nfaStates:      nextNFAStates,
+		isMatch:        isMatch,
+		isFromWord:     nextIsFromWord,
+		validatorState: nextValidatorState,
+		lookBehind:     lookBehind,
 	}
 
 	// Insert into cache
 	_, err := cache.Insert(key, newState)
 	if err != nil {
-		// Cache is full. Try to clear and continue instead of NFA fallback.
+		// Prepare a fresh cache for subsequent searches. The current one
+		// must fall back because its transition rows are no longer valid.
 		if clearErr := d.tryClearCache(cache); clearErr != nil {
 			// Max clears exceeded - fall back to NFA
 			return nil, clearErr
 		}
-		// Cache was cleared successfully. Return errCacheCleared to signal
-		// the search loop that all state pointers are now stale and it must
-		// re-obtain the start state at the current position.
 		return nil, errCacheCleared
 	}
 
@@ -1511,7 +549,7 @@ func containsNFAMatch(n *nfa.NFA, states []nfa.StateID) bool {
 }
 
 // tryClearCache attempts to clear the DFA cache and rebuild the start state.
-// Returns nil on success (cache was cleared, search can continue).
+// Returns nil when the cache is ready for the next search.
 // Returns ErrCacheFull if the maximum number of cache clears has been exceeded.
 //
 // After a successful clear:
@@ -1531,16 +569,10 @@ func (d *DFA) tryClearCache(cache *DFACache) error {
 	// ClearKeepMemory also resets stateList and startTable.
 	cache.ClearKeepMemory()
 
-	// Rebuild the start state from scratch.
-	// This is necessary because the search needs a valid start state to
-	// re-initialize from the current position.
+	// Rebuild the default start state for subsequent searches.
 	builder := NewBuilderWithWordBoundary(d.nfa, d.config, d.hasWordBoundary)
-	startLook := LookSetFromStartKind(StartText)
-	startStateSet := builder.epsilonClosure([]nfa.StateID{d.nfa.StartUnanchored()}, startLook)
-	// With 1-byte match delay, start states are never match states.
-	startState := NewStateWithStride(StartState, startStateSet, false, false, d.AlphabetLen())
-
-	key := ComputeStateKeyWithWord(startStateSet, false)
+	startState, key := ComputeStartStateWithStride(builder, d.nfa, DefaultStartConfig(), cache.stride)
+	startState.id = StartState
 	_, _ = cache.Insert(key, startState) // Cannot fail: cache was just cleared
 	cache.registerState(startState)
 
@@ -1569,44 +601,28 @@ func (d *DFA) checkEOIMatch(state *State) bool {
 	// Create a temporary builder for EOI resolution
 	// Use NewBuilderWithWordBoundary to avoid O(states) scan per call (Issue #105)
 	builder := NewBuilderWithWordBoundary(d.nfa, d.config, d.hasWordBoundary)
-	return builder.CheckEOIMatch(state.NFAStates(), state.IsFromWord())
+	look := state.lookBehind | LookSetForEOI() | wordLook(state.IsFromWord())
+	return builder.matchesWithLook(state.NFAStates(), look)
 }
 
-// checkWordBoundaryMatch checks if resolving word boundary assertions with
-// the given next byte would result in a match.
-//
-// This is needed for patterns like `test\b` where after matching "test",
-// the next byte (e.g., '!') creates a word boundary that satisfies \b.
-// The \b resolves to Match state, but we shouldn't consume the '!'.
-//
-// Returns true if crossing a word boundary results in a NEW match (i.e., the current
-// state wasn't already a match, but resolving word boundaries produces one).
-// Returns false for patterns without word boundaries (e.g., `a*`).
-func (d *DFA) checkWordBoundaryMatch(state *State, nextByte byte) bool {
+// checkReverseEnd evaluates a pending boundary at the lower bound of a
+// reverse scan. A nonzero bound still has a byte on its left.
+func (d *DFA) checkReverseEnd(state *State, haystack []byte, start int) bool {
 	if state == nil {
 		return false
 	}
-
-	// If already a match state, don't use word boundary shortcut
-	// Let normal processing handle it (for leftmost-longest semantics)
-	if state.IsMatch() {
-		return false
+	if !d.hasWordBoundary {
+		return containsNFAMatch(d.nfa, state.NFAStates())
 	}
-
-	// Use NewBuilderWithWordBoundary to avoid O(states) scan per call (Issue #105)
-	builder := NewBuilderWithWordBoundary(d.nfa, d.config, d.hasWordBoundary)
-	isFromWord := state.IsFromWord()
-	isNextWord := isWordByte(nextByte)
-	wordBoundarySatisfied := isFromWord != isNextWord
-
-	// Resolve word boundary assertions
-	// This only expands states if word boundary assertions are actually crossed
-	resolved := builder.resolveWordBoundaries(state.NFAStates(), wordBoundarySatisfied)
-
-	// Check if resolving word boundaries added any match states
-	// If resolved == original states (no word boundaries crossed), this returns false
-	// because the original states weren't matches (checked above)
-	return builder.containsMatchState(resolved)
+	look := state.lookBehind
+	if start == 0 {
+		look |= LookSetForEOI()
+	} else if haystack[start-1] == '\n' {
+		look |= LookEndLine
+	}
+	prevWord := start > 0 && isWordByte(haystack[start-1])
+	builder := NewBuilderWithWordBoundary(d.nfa, d.config, true)
+	return builder.matchesWithLook(state.NFAStates(), look|wordLook(state.IsFromWord() != prevWord))
 }
 
 // getStartState returns the appropriate start state for the given position.
@@ -1642,9 +658,8 @@ func (d *DFA) getStartState(cache *DFACache, haystack []byte, pos int, anchored 
 	// This handles the case where another goroutine may have inserted it
 	insertedState, existed, err := cache.GetOrInsert(key, state)
 	if err != nil {
-		// Cache full - return the computed state anyway
-		// (it won't be cached, but search can continue)
-		return state
+		// An unregistered state has no transition row. Use the caller's fallback.
+		return nil
 	}
 
 	// Register in ID lookup map (only if we inserted a new state)
@@ -1714,20 +729,6 @@ func (d *DFA) nfaFallbackAnchored(cache *DFACache, haystack []byte, startPos int
 		return -1
 	}
 	return end
-}
-
-// matchesEmpty checks if the pattern matches an empty string
-func (d *DFA) matchesEmpty(cache *DFACache) bool {
-	// With 1-byte match delay, the start state is never tagged as match.
-	// Check if the start state's NFA states contain a match (for empty patterns).
-	startState := cache.getState(StartState)
-	if startState != nil && containsNFAMatch(d.nfa, startState.NFAStates()) {
-		return true
-	}
-
-	// Fall back to NFA for empty match check (handles word boundaries, etc.)
-	start, end, matched := d.fallbackPikeVM(cache).Search([]byte{})
-	return matched && start == 0 && end == 0
 }
 
 // tryDetectAccelerationWithCache attempts acceleration detection using flatTrans.
@@ -1850,7 +851,7 @@ func (d *DFA) byteToClass(b byte) byte {
 // Returns the position where a match ends (scanning backward), or -1 if no match.
 // For reverse search, a "match" means the reverse DFA reached a match state,
 // which corresponds to finding the START of a match in the original direction.
-func (d *DFA) SearchReverse(cache *DFACache, haystack []byte, start, end int) int { //nolint:funlen // 4x unrolled reverse DFA search
+func (d *DFA) SearchReverse(cache *DFACache, haystack []byte, start, end int) int {
 	if end <= start || end > len(haystack) {
 		return -1
 	}
@@ -1869,121 +870,46 @@ func (d *DFA) SearchReverse(cache *DFACache, haystack []byte, start, end int) in
 	// Hot loop: flat transition table (Rust approach).
 	sid := currentState.id
 	ft := cache.flatTrans
-	ftLen := len(ft)
-
-	if ftLen > 0 {
-		_ = ft[ftLen-1]
-	}
-
-	// === 4x UNROLLED REVERSE LOOP ===
-	// With match delay, any tagged state (including match) breaks to slow path.
-	var revOff int
-	var nextSID StateID
+	// Stop before the first tagged transition so the tail handles it.
 	for at >= start+3 {
-		// Transition 1
-		revOff = sid.Offset() + int(d.byteToClass(haystack[at]))
-		if revOff >= ftLen {
-			goto reverseSlowPath
+		next := ft[sid.Offset()+int(d.byteToClass(haystack[at]))]
+		if next.IsTagged() {
+			break
 		}
-		nextSID = ft[revOff]
-		if nextSID.IsTagged() {
-			goto reverseSlowPath
+		sid, at = next, at-1
+		next = ft[sid.Offset()+int(d.byteToClass(haystack[at]))]
+		if next.IsTagged() {
+			break
 		}
-		sid = nextSID
-		at--
-
-		// Transition 2
-		revOff = sid.Offset() + int(d.byteToClass(haystack[at]))
-		if revOff >= ftLen {
-			goto reverseSlowPath
+		sid, at = next, at-1
+		next = ft[sid.Offset()+int(d.byteToClass(haystack[at]))]
+		if next.IsTagged() {
+			break
 		}
-		nextSID = ft[revOff]
-		if nextSID.IsTagged() {
-			goto reverseSlowPath
+		sid, at = next, at-1
+		next = ft[sid.Offset()+int(d.byteToClass(haystack[at]))]
+		if next.IsTagged() {
+			break
 		}
-		sid = nextSID
-		at--
-
-		// Transition 3
-		revOff = sid.Offset() + int(d.byteToClass(haystack[at]))
-		if revOff >= ftLen {
-			goto reverseSlowPath
-		}
-		nextSID = ft[revOff]
-		if nextSID.IsTagged() {
-			goto reverseSlowPath
-		}
-		sid = nextSID
-		at--
-
-		// Transition 4
-		revOff = sid.Offset() + int(d.byteToClass(haystack[at]))
-		if revOff >= ftLen {
-			goto reverseSlowPath
-		}
-		nextSID = ft[revOff]
-		if nextSID.IsTagged() {
-			goto reverseSlowPath
-		}
-		sid = nextSID
-		at--
-
-		continue
-
-	reverseSlowPath:
-		break
+		sid, at = next, at-1
 	}
 
 	// === SINGLE-BYTE REVERSE TAIL LOOP ===
 	for at >= start {
 		b := haystack[at]
 
-		classIdx := int(d.byteToClass(b))
-		offset := sid.Offset() + classIdx
-
-		var nextID StateID
-		if offset < ftLen {
-			nextID = ft[offset]
-		} else {
-			nextID = InvalidState
-		}
-
-		switch nextID {
-		case InvalidState:
-			currentState = cache.getState(sid)
-			if currentState == nil {
-				return d.nfaFallbackReverse(cache, haystack, start, end)
-			}
-			nextState, err := d.determinize(cache, currentState, b)
-			if err != nil {
-				if isCacheCleared(err) {
-					currentState = d.getStartStateForReverse(cache, haystack, at+1)
-					if currentState == nil {
-						return d.nfaFallbackReverse(cache, haystack, start, end)
-					}
-					sid = currentState.id
-					ft = cache.flatTrans
-					ftLen = len(ft)
-					continue
-				}
-				return d.nfaFallbackReverse(cache, haystack, start, end)
-			}
-			if nextState == nil {
-				return lastMatch
-			}
-			sid = nextState.id
+		next := ft[sid.Offset()+int(d.byteToClass(b))]
+		if next == InvalidState {
+			next = d.buildTransition(cache, sid, b)
 			ft = cache.flatTrans
-			ftLen = len(ft)
-
+		}
+		switch next {
 		case DeadState:
 			return lastMatch
-
 		case QuitState:
 			return d.nfaFallbackReverse(cache, haystack, start, end)
-
-		default:
-			sid = nextID
 		}
+		sid = next
 
 		// 1-byte match delay for reverse: the match tag on the new state means
 		// the OLD state had NFA match. In reverse search, the match position
@@ -1999,7 +925,7 @@ func (d *DFA) SearchReverse(cache *DFACache, haystack []byte, start, end int) in
 	// EOI for reverse: at region start, check if current state's NFA states
 	// contain a delayed match. If so, the match starts at 'start'.
 	eoi := cache.getState(sid)
-	if eoi != nil && containsNFAMatch(d.nfa, eoi.NFAStates()) {
+	if d.checkReverseEnd(eoi, haystack, start) {
 		lastMatch = start
 	}
 
@@ -2063,58 +989,22 @@ func (d *DFA) SearchReverseLimited(cache *DFACache, haystack []byte, start, end,
 	// Hot loop: flat transition table (Rust approach).
 	sid := currentState.id
 	ft := cache.flatTrans
-	ftLen := len(ft)
 
 	for at := end - 1; at >= lowerBound; at-- {
 		b := haystack[at]
 
-		classIdx := int(d.byteToClass(b))
-		offset := sid.Offset() + classIdx
-
-		var nextID StateID
-		if offset < ftLen {
-			nextID = ft[offset]
-		} else {
-			nextID = InvalidState
-		}
-
-		switch nextID {
-		case InvalidState:
-			currentState = cache.getState(sid)
-			if currentState == nil {
-				return nfaFallback()
-			}
-			nextState, err := d.determinize(cache, currentState, b)
-			if err != nil {
-				if isCacheCleared(err) {
-					currentState = d.getStartStateForReverse(cache, haystack, at+1)
-					if currentState == nil {
-						return nfaFallback()
-					}
-					sid = currentState.id
-					ft = cache.flatTrans
-					ftLen = len(ft)
-					at++ // Will be decremented by for-loop
-					continue
-				}
-				return nfaFallback()
-			}
-			if nextState == nil {
-				return lastMatch
-			}
-			sid = nextState.id
+		next := ft[sid.Offset()+int(d.byteToClass(b))]
+		if next == InvalidState {
+			next = d.buildTransition(cache, sid, b)
 			ft = cache.flatTrans
-			ftLen = len(ft)
-
+		}
+		switch next {
 		case DeadState:
 			return lastMatch
-
 		case QuitState:
 			return nfaFallback()
-
-		default:
-			sid = nextID
 		}
+		sid = next
 
 		// 1-byte match delay for reverse: match position is at+1
 		if cache.IsMatchState(sid) {
@@ -2131,7 +1021,7 @@ func (d *DFA) SearchReverseLimited(cache *DFACache, haystack []byte, start, end,
 
 	// EOI for reverse: check delayed match at region start
 	eoi := cache.getState(sid)
-	if eoi != nil && containsNFAMatch(d.nfa, eoi.NFAStates()) {
+	if d.checkReverseEnd(eoi, haystack, start) {
 		lastMatch = lowerBound
 	}
 
@@ -2163,58 +1053,22 @@ func (d *DFA) IsMatchReverse(cache *DFACache, haystack []byte, start, end int) b
 	// Hot loop: flat transition table (Rust approach).
 	sid := currentState.id
 	ft := cache.flatTrans
-	ftLen := len(ft)
 
 	for at := end - 1; at >= start; at-- {
 		b := haystack[at]
 
-		classIdx := int(d.byteToClass(b))
-		offset := sid.Offset() + classIdx
-
-		var nextID StateID
-		if offset < ftLen {
-			nextID = ft[offset]
-		} else {
-			nextID = InvalidState
-		}
-
-		switch nextID {
-		case InvalidState:
-			currentState = cache.getState(sid)
-			if currentState == nil {
-				return d.nfaFallbackReverse(cache, haystack, start, end) >= 0
-			}
-			nextState, err := d.determinize(cache, currentState, b)
-			if err != nil {
-				if isCacheCleared(err) {
-					currentState = d.getStartStateForReverse(cache, haystack, at+1)
-					if currentState == nil {
-						return d.nfaFallbackReverse(cache, haystack, start, end) >= 0
-					}
-					sid = currentState.id
-					ft = cache.flatTrans
-					ftLen = len(ft)
-					at++ // Will be decremented by for-loop
-					continue
-				}
-				return d.nfaFallbackReverse(cache, haystack, start, end) >= 0
-			}
-			if nextState == nil {
-				return false
-			}
-			sid = nextState.id
+		next := ft[sid.Offset()+int(d.byteToClass(b))]
+		if next == InvalidState {
+			next = d.buildTransition(cache, sid, b)
 			ft = cache.flatTrans
-			ftLen = len(ft)
-
+		}
+		switch next {
 		case DeadState:
 			return false
-
 		case QuitState:
 			return d.nfaFallbackReverse(cache, haystack, start, end) >= 0
-
-		default:
-			sid = nextID
 		}
+		sid = next
 
 		// 1-byte match delay: match detected after transition
 		if cache.IsMatchState(sid) {
@@ -2224,7 +1078,7 @@ func (d *DFA) IsMatchReverse(cache *DFACache, haystack []byte, start, end int) b
 
 	// EOI for reverse: check if current state's NFA states contain match
 	eoi := cache.getState(sid)
-	return eoi != nil && containsNFAMatch(d.nfa, eoi.NFAStates())
+	return d.checkReverseEnd(eoi, haystack, start)
 }
 
 // getStartStateForReverse returns the appropriate start state for reverse search.
@@ -2252,7 +1106,7 @@ func (d *DFA) getStartStateForReverse(cache *DFACache, haystack []byte, end int)
 
 	insertedState, existed, err := cache.GetOrInsert(key, state)
 	if err != nil {
-		return state
+		return nil
 	}
 
 	if !existed {
@@ -2269,16 +1123,31 @@ func (d *DFA) getStartStateForReverse(cache *DFACache, haystack []byte, end int)
 // nfaFallbackReverse handles NFA fallback for reverse search.
 // d.nfa is a reverse NFA: it reads haystack[start:end] backward from end, so
 // the PikeVM runs on those bytes reversed. As in the DFA, the longest match
-// anchored at end gives the leftmost match start. A reverse NFA has no look
-// assertions, so no context outside [start, end) is needed.
+// anchored at end gives the leftmost match start.
 func (d *DFA) nfaFallbackReverse(cache *DFACache, haystack []byte, start, end int) int {
-	reversed := make([]byte, end-start)
+	// Include one neighbor on each side for word assertions, but keep
+	// those bytes outside the span the reverse NFA is allowed to consume.
+	lo, hi := start, end
+	if d.hasWordBoundary {
+		lo = max(0, start-1)
+		if end < len(haystack) {
+			hi++
+		}
+	}
+	reversed := make([]byte, hi-lo)
 	for i := range reversed {
-		reversed[i] = haystack[end-1-i]
+		reversed[i] = haystack[hi-1-i]
 	}
 	pikevm := d.fallbackPikeVM(cache)
 	pikevm.SetLongest(true)
 	defer pikevm.SetLongest(false)
+	if lo != start || hi != end {
+		match := pikevm.SearchWithCapturesInSpan(reversed, hi-end, hi-start)
+		if match == nil {
+			return -1
+		}
+		return hi - match.End
+	}
 	matchStart, matchEnd, matched := pikevm.Search(reversed)
 	if !matched || matchStart != 0 {
 		return -1

@@ -242,14 +242,11 @@ func ComputeStartStateWithStride(builder *Builder, n *nfa.NFA, config StartConfi
 	//   - StartNonWord: previous byte was non-word → isFromWord = false
 	isFromWord := config.Kind == StartWord
 
-	// Compute state key for caching
-	// The key now includes word context - states with same NFA states but
-	// different isFromWord are DIFFERENT DFA states!
-	key := ComputeStateKeyWithWord(startStateSet, isFromWord)
-
-	// Create DFA state with word context and stride (ID will be assigned by caller)
 	state := NewStateWithStride(InvalidState, startStateSet, isMatch, isFromWord, stride)
-
+	if builder.hasWordBoundary {
+		state.lookBehind = lookHave
+	}
+	key := orderedStateKey(startStateSet, isFromWord, isMatch, VS0, state.lookBehind)
 	return state, key
 }
 

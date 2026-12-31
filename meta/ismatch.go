@@ -51,7 +51,8 @@ func (e *Engine) IsMatch(haystack []byte) bool {
 	case UseTeddy:
 		return e.isMatchTeddy(haystack)
 	case UseDigitPrefilter:
-		return e.isMatchDigitPrefilter(haystack)
+		_, _, found := e.findIndicesDigitPrefilterAt(haystack, 0)
+		return found
 	case UseAhoCorasick:
 		return e.isMatchAhoCorasick(haystack)
 	case UseAnchoredLiteral:
@@ -269,54 +270,6 @@ func (e *Engine) isMatchTeddy(haystack []byte) bool {
 
 	atomic.AddUint64(&e.stats.PrefilterHits, 1)
 	return e.prefilter.Find(haystack, 0) != -1
-}
-
-// isMatchDigitPrefilter checks for match using digit prefilter.
-// Optimized for boolean matching with early termination.
-func (e *Engine) isMatchDigitPrefilter(haystack []byte) bool {
-	if e.digitPrefilter == nil {
-		return e.isMatchNFA(haystack)
-	}
-
-	atomic.AddUint64(&e.stats.PrefilterHits, 1)
-	pos := 0
-
-	// Acquire pooled state once for the entire loop to avoid repeated get/put
-	state := e.getSearchState()
-	defer e.putSearchState(state)
-
-	for pos < len(haystack) {
-		digitPos := e.digitPrefilter.Find(haystack, pos)
-		if digitPos < 0 {
-			return false // No more digits
-		}
-
-		// Use ANCHORED DFA — pattern MUST start at digitPos.
-		// Unanchored FindAt scans to end of input per candidate = O(n²).
-		// Anchored checks only a few bytes per candidate = O(pattern_len).
-		if e.dfa != nil {
-			atomic.AddUint64(&e.stats.DFASearches, 1)
-			if e.dfa.SearchAtAnchored(state.dfaCache, haystack, digitPos) != -1 {
-				return true
-			}
-		} else {
-			atomic.AddUint64(&e.stats.NFASearches, 1)
-			start, _, found := state.pikevm.SearchAt(haystack, digitPos)
-			if found && start == digitPos {
-				return true
-			}
-		}
-
-		pos = digitPos + 1
-		// Skip entire digit run when safe (same optimization as findIndicesDigitPrefilter)
-		if e.digitRunSkipSafe {
-			for pos < len(haystack) && haystack[pos] >= '0' && haystack[pos] <= '9' {
-				pos++
-			}
-		}
-	}
-
-	return false
 }
 
 // isMatchAhoCorasick checks for match using Aho-Corasick automaton.

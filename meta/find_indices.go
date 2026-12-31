@@ -46,7 +46,7 @@ func (e *Engine) FindIndices(haystack []byte) (start, end int, found bool) {
 	case UseTeddy:
 		return e.findIndicesTeddy(haystack)
 	case UseDigitPrefilter:
-		return e.findIndicesDigitPrefilter(haystack)
+		return e.findIndicesDigitPrefilterAt(haystack, 0)
 	case UseAhoCorasick:
 		return e.findIndicesAhoCorasick(haystack)
 	case UseMultilineReverseSuffix:
@@ -948,140 +948,55 @@ func (e *Engine) findIndicesTeddyAt(haystack []byte, at int) (int, int, bool) {
 	return e.findIndicesNFAAt(haystack, pos)
 }
 
-// findIndicesDigitPrefilter returns indices using digit prefilter - zero alloc.
-func (e *Engine) findIndicesDigitPrefilter(haystack []byte) (int, int, bool) {
-	if e.digitPrefilter == nil {
-		return e.findIndicesNFA(haystack)
-	}
-
-	atomic.AddUint64(&e.stats.PrefilterHits, 1)
-	pos := 0
-
-	// Acquire pooled state once for the entire loop
-	state := e.getSearchState()
-	defer e.putSearchState(state)
-
-	for pos < len(haystack) {
-		digitPos := e.digitPrefilter.Find(haystack, pos)
-		if digitPos < 0 {
-			return -1, -1, false
-		}
-
-		if e.dfa != nil {
-			atomic.AddUint64(&e.stats.DFASearches, 1)
-			// Use anchored search - pattern MUST start at digitPos
-			// This is much faster than PikeVM for patterns that require digit start
-			endPos := e.dfa.SearchAtAnchored(state.dfaCache, haystack, digitPos)
-			if endPos != -1 {
-				return digitPos, endPos, true
-			}
-		} else {
-			atomic.AddUint64(&e.stats.NFASearches, 1)
-			start, end, found := state.pikevm.SearchAt(haystack, digitPos)
-			if found {
-				return start, end, true
-			}
-		}
-
-		pos = digitPos + 1
-		// When the leading digit class is greedy unbounded (\d+, \d*), all
-		// positions in the same digit run reach the same DFA state after
-		// consuming digits, so they all fail identically. Skip the entire run.
-		if e.digitRunSkipSafe {
-			for pos < len(haystack) && haystack[pos] >= '0' && haystack[pos] <= '9' {
-				pos++
-			}
-		}
-	}
-
-	return -1, -1, false
-}
-
-// findIndicesDigitPrefilterAt returns indices starting at position 'at' - zero alloc.
+// findIndicesDigitPrefilterAt acquires one search state for the candidate loop.
 func (e *Engine) findIndicesDigitPrefilterAt(haystack []byte, at int) (int, int, bool) {
-	if e.digitPrefilter == nil || at >= len(haystack) {
-		return e.findIndicesNFAAt(haystack, at)
-	}
-
-	atomic.AddUint64(&e.stats.PrefilterHits, 1)
-	pos := at
-
-	// Acquire pooled state once for the entire loop
 	state := e.getSearchState()
 	defer e.putSearchState(state)
-
-	for pos < len(haystack) {
-		digitPos := e.digitPrefilter.Find(haystack, pos)
-		if digitPos < 0 {
-			return -1, -1, false
-		}
-
-		if e.dfa != nil {
-			atomic.AddUint64(&e.stats.DFASearches, 1)
-			// Use anchored search - pattern MUST start at digitPos
-			// This is much faster than PikeVM for patterns that require digit start
-			endPos := e.dfa.SearchAtAnchored(state.dfaCache, haystack, digitPos)
-			if endPos != -1 {
-				return digitPos, endPos, true
-			}
-		} else {
-			atomic.AddUint64(&e.stats.NFASearches, 1)
-			start, end, found := state.pikevm.SearchAt(haystack, digitPos)
-			if found {
-				return start, end, true
-			}
-		}
-
-		pos = digitPos + 1
-		if e.digitRunSkipSafe {
-			for pos < len(haystack) && haystack[pos] >= '0' && haystack[pos] <= '9' {
-				pos++
-			}
-		}
-	}
-
-	return -1, -1, false
+	return e.findIndicesDigitPrefilterAtWithState(haystack, at, state)
 }
 
-// findIndicesDigitPrefilterAtWithState searches using digit prefilter, reusing provided state.
-// Eliminates per-match sync.Pool overhead when called from FindAll/Count loops.
+// findIndicesDigitPrefilterAtWithState is shared by single searches and
+// FindAll/Count so they use identical candidate and match priority rules.
 func (e *Engine) findIndicesDigitPrefilterAtWithState(haystack []byte, at int, state *SearchState) (int, int, bool) {
-	if e.digitPrefilter == nil || at >= len(haystack) {
-		return e.findIndicesNFAAtWithState(haystack, at, state)
+	// The DFA discards lower-priority alternatives at the first match.
+	// Longest needs all of them, so run the pooled PikeVM from the original offset.
+	if e.longest || e.digitPrefilter == nil || e.dfa == nil {
+		atomic.AddUint64(&e.stats.NFASearches, 1)
+		return state.pikevm.SearchAt(haystack, at)
 	}
 
 	atomic.AddUint64(&e.stats.PrefilterHits, 1)
-	pos := at
-
-	for pos < len(haystack) {
-		digitPos := e.digitPrefilter.Find(haystack, pos)
-		if digitPos < 0 {
-			return -1, -1, false
+	// A subset such as [1-9]+ cannot skip a whole digit run. Bound the
+	// number of overlapping anchored scans before switching to one
+	// forward PikeVM search over all remaining candidates.
+	const maxRunAttempts = 64
+	runStart := at
+	for at < len(haystack) {
+		pos := e.digitPrefilter.Find(haystack, at)
+		if pos < 0 {
+			break
 		}
 
-		if e.dfa != nil {
-			atomic.AddUint64(&e.stats.DFASearches, 1)
-			// Use anchored search - pattern MUST start at digitPos
-			endPos := e.dfa.SearchAtAnchored(state.dfaCache, haystack, digitPos)
-			if endPos != -1 {
-				return digitPos, endPos, true
-			}
-		} else {
-			atomic.AddUint64(&e.stats.NFASearches, 1)
-			start, end, found := state.pikevm.SearchAt(haystack, digitPos)
-			if found {
-				return start, end, true
-			}
+		// Verification must be anchored to return pos as the match start.
+		atomic.AddUint64(&e.stats.DFASearches, 1)
+		if end := e.dfa.SearchAtAnchored(state.dfaCache, haystack, pos); end != -1 {
+			return pos, end, true
 		}
 
-		pos = digitPos + 1
+		if pos != at {
+			runStart = pos
+		}
+		at = pos + 1
 		if e.digitRunSkipSafe {
-			for pos < len(haystack) && haystack[pos] >= '0' && haystack[pos] <= '9' {
-				pos++
+			for at < len(haystack) && haystack[at] >= '0' && haystack[at] <= '9' {
+				at++
 			}
+		} else if at-runStart >= maxRunAttempts {
+			atomic.AddUint64(&e.stats.PrefilterAbandoned, 1)
+			atomic.AddUint64(&e.stats.NFASearches, 1)
+			return state.pikevm.SearchAt(haystack, at)
 		}
 	}
-
 	return -1, -1, false
 }
 

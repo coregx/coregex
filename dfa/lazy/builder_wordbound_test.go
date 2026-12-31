@@ -164,7 +164,7 @@ func TestWordBoundaryDFACorrectness(t *testing.T) {
 		{`\bfoo\b`, "foo bar"},
 		{`\bfoo\b`, "foobar"},
 		{`\bfoo\b`, "barfoo"},
-		// {`\bfoo\b`, "bar foo baz"}, — known limitation: lazy DFA word boundary at non-zero position
+		{`\bfoo\b`, "bar foo baz"},
 		{`\btest`, "test123"},
 		{`\btest`, "atest"},
 		{`test\b`, "mytest"},

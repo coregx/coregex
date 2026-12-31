@@ -23,8 +23,8 @@ import "github.com/coregx/coregex/nfa"
 //
 // Memory management:
 //   - States are never evicted individually (no LRU overhead)
-//   - When cache is full, it is cleared entirely and search continues
-//   - After too many clears, falls back to NFA
+//   - A full cache triggers NFA fallback for the current search
+//   - Clearing makes room for states in subsequent searches
 //   - Clearing keeps allocated memory to avoid re-allocation
 type DFACache struct {
 	// states maps StateKey -> DFA State (used only in determinize slow path)
@@ -45,7 +45,7 @@ type DFACache struct {
 
 	// flatTrans is the flat transition table.
 	// Layout: [state0_c0, state0_c1, ..., state0_cN, state1_c0, ...]
-	// InvalidState (0xFFFFFFFF) = unknown transition (needs determinize).
+	// InvalidState = unknown transition (needs determinize).
 	flatTrans []StateID
 
 	// stride is the number of byte equivalence classes (alphabet size).
@@ -259,14 +259,23 @@ func (c *DFACache) ResetStats() {
 	c.misses = 0
 }
 
+// resetRows invalidates every old ID. Insert appends InvalidState for each
+// newly exposed slot, including when reusing the existing backing array.
+// Zeroing flatTrans would leave valid transitions to StartState (ID 0).
+func (c *DFACache) resetRows() {
+	clear(c.stateList)
+	c.flatTrans = c.flatTrans[:0]
+	c.stateList = c.stateList[:0]
+	c.startTable = newStartTableFromByteMap(&c.startTable.byteMap)
+	c.nextID = StateID(c.stride)
+}
+
 // Clear removes all states from the cache and resets statistics.
 // This also resets the clear counter. Primarily for testing.
 func (c *DFACache) Clear() {
 	// Clear map (GC will reclaim memory)
 	c.states = make(map[StateKey]*State)
-	c.stateList = c.stateList[:0]
-	c.startTable = newStartTableFromByteMap(&c.startTable.byteMap)
-	c.nextID = StateID(c.stride)
+	c.resetRows()
 	c.clearCount = 0
 	c.hits = 0
 	c.misses = 0
@@ -274,8 +283,7 @@ func (c *DFACache) Clear() {
 
 // ClearKeepMemory clears all states from the cache but keeps the allocated
 // map memory for reuse and increments the clear counter. This is used during
-// search when the cache is full: instead of falling back to NFA permanently,
-// we clear the cache and continue DFA search, rebuilding states on demand.
+// search when the cache is full, so later searches can rebuild on demand.
 //
 // Unlike Clear(), this method:
 //   - Increments clearCount (tracks clears during a search)
@@ -289,14 +297,8 @@ func (c *DFACache) Clear() {
 //
 // Inspired by Rust regex-automata's cache clearing strategy (hybrid/dfa.rs).
 func (c *DFACache) ClearKeepMemory() {
-	// Clear the map using Go's optimized clear-by-range idiom.
-	// This reuses the map's internal memory (buckets) instead of reallocating.
-	for k := range c.states {
-		delete(c.states, k)
-	}
-	c.stateList = c.stateList[:0]
-	c.startTable = newStartTableFromByteMap(&c.startTable.byteMap)
-	c.nextID = StateID(c.stride)
+	clear(c.states)
+	c.resetRows()
 	c.clearCount++
 }
 
@@ -347,12 +349,8 @@ func (c *DFACache) registerState(state *State) {
 // for efficient reuse. The startTable byteMap is preserved (immutable).
 func (c *DFACache) Reset() {
 	// Clear map entries but keep bucket memory
-	for k := range c.states {
-		delete(c.states, k)
-	}
-	c.stateList = c.stateList[:0]
-	c.startTable = newStartTableFromByteMap(&c.startTable.byteMap)
-	c.nextID = StateID(c.stride)
+	clear(c.states)
+	c.resetRows()
 	c.clearCount = 0
 	c.hits = 0
 	c.misses = 0
