@@ -487,6 +487,8 @@ func TestBacktracker_ManualRuneAny_Search(t *testing.T) {
 		{"2byte utf8", "a\u00e9b", 0, 4, true},
 		{"3byte utf8", "a\u4e16b", 0, 5, true},
 		{"4byte utf8", "a\U0001f600b", 0, 6, true},
+		{"invalid lead", "a\xc3b", 0, 3, true},
+		{"invalid three-byte sequence", "a\xe2bc", 0, 3, true},
 		{"no match", "ab", -1, -1, false},
 	}
 
@@ -529,6 +531,7 @@ func TestBacktracker_ManualRuneAnyNotNL_Search(t *testing.T) {
 		{"ascii", "axb", 0, 3, true},
 		{"newline rejected", "a\nb", -1, -1, false},
 		{"3byte utf8", "a\u4e16b", 0, 5, true},
+		{"invalid four-byte sequence", "a\xf0bcd", 0, 3, true},
 	}
 
 	for _, tt := range tests {

@@ -111,6 +111,18 @@ func (e *Engine) FindIndicesAt(haystack []byte, at int) (start, end int, found b
 	}
 }
 
+func (e *Engine) canUseBacktrackerForFind() bool {
+	if e.boundedBacktracker == nil {
+		return false
+	}
+	if !e.canMatchEmpty {
+		return true
+	}
+	// A standalone \B has no competing greedy branches and needs rune-aligned starts.
+	look, next := e.nfa.State(e.nfa.StartAnchored()).Look()
+	return look == nfa.LookNoWordBoundary && e.nfa.IsMatch(next)
+}
+
 // findIndicesNFA searches using NFA (PikeVM) directly - zero alloc.
 // Uses prefilter for skip-ahead when available (like Rust regex).
 //
@@ -124,7 +136,7 @@ func (e *Engine) findIndicesNFA(haystack []byte) (int, int, bool) {
 	// BoundedBacktracker can be used for Find operations only when:
 	// 1. It's available
 	// 2. Pattern cannot match empty (BT has greedy semantics that break empty match handling)
-	useBT := e.boundedBacktracker != nil && !e.canMatchEmpty
+	useBT := e.canUseBacktrackerForFind()
 
 	// Get pooled state for thread-safe execution
 	state := e.getSearchState()
@@ -185,7 +197,7 @@ func (e *Engine) findIndicesNFAAt(haystack []byte, at int) (int, int, bool) {
 	atomic.AddUint64(&e.stats.NFASearches, 1)
 
 	// BoundedBacktracker can be used for Find operations only when safe
-	useBT := e.boundedBacktracker != nil && !e.canMatchEmpty
+	useBT := e.canUseBacktrackerForFind()
 
 	// Get pooled state for thread-safe execution
 	state := e.getSearchState()
@@ -720,7 +732,6 @@ func (e *Engine) findIndicesBidirectionalDFACore(haystack []byte, at int, state 
 // Used by BoundedBacktracker fallback where greedy semantics are required.
 // Accepts optional state to avoid redundant pool.Get when caller already has one.
 func (e *Engine) findIndicesBidirectionalDFALongest(haystack []byte, at int, existingState ...*SearchState) (int, int, bool) {
-	atomic.AddUint64(&e.stats.DFASearches, 1)
 	var state *SearchState
 	if len(existingState) > 0 && existingState[0] != nil {
 		state = existingState[0]
@@ -728,6 +739,11 @@ func (e *Engine) findIndicesBidirectionalDFALongest(haystack []byte, at int, exi
 		state = e.getSearchState()
 		defer e.putSearchState(state)
 	}
+	// The forward DFA breaks at the first match, so only PikeVM can honor Longest here.
+	if e.longest {
+		return state.pikevm.SearchWithSlotTableAt(haystack, at, nfa.SearchModeFind)
+	}
+	atomic.AddUint64(&e.stats.DFASearches, 1)
 	end := e.dfa.SearchAt(state.dfaCache, haystack, at)
 	if end == -1 {
 		return -1, -1, false
@@ -810,38 +826,20 @@ func (e *Engine) findIndicesBoundedBacktrackerAt(haystack []byte, at int) (int, 
 	// V11-002 ASCII optimization.
 	// For start-anchored patterns, limit the IsASCII check to a small prefix
 	// to avoid O(n) scan of the entire input when only position 0 matters.
-	if e.asciiBoundedBacktracker != nil {
-		asciiCheck := remaining
-		if e.isStartAnchored && len(asciiCheck) > 4096 {
-			asciiCheck = asciiCheck[:4096]
-		}
-		if simd.IsASCII(asciiCheck) {
-			if !e.asciiBoundedBacktracker.CanHandle(len(remaining)) {
-				if e.dfa != nil && e.reverseDFA != nil {
-					return e.findIndicesBidirectionalDFALongest(haystack, at, state)
-				}
-				return e.skipPikeVM(state).SearchWithSlotTableAt(haystack, at, nfa.SearchModeFind)
-			}
-			start, end, found := e.asciiBoundedBacktracker.SearchWithState(remaining, state.backtracker)
-			if found {
-				return at + start, at + end, true
-			}
-			return -1, -1, false
-		}
+	// That shortcut is unsafe because an anchored match can consume the entire input.
+	bt := e.boundedBacktracker
+	if e.asciiBoundedBacktracker != nil && simd.IsASCII(remaining) {
+		bt = e.asciiBoundedBacktracker
 	}
 
-	if !e.boundedBacktracker.CanHandle(len(remaining)) {
+	if !bt.CanHandle(len(remaining)) {
 		if e.dfa != nil && e.reverseDFA != nil {
 			return e.findIndicesBidirectionalDFALongest(haystack, at, state)
 		}
-		return e.findIndicesNFAAtWithState(haystack, at, state)
+		return state.pikevm.SearchWithSlotTableAt(haystack, at, nfa.SearchModeFind)
 	}
 
-	start, end, found := e.boundedBacktracker.SearchWithState(remaining, state.backtracker)
-	if found {
-		return at + start, at + end, true
-	}
-	return -1, -1, false
+	return bt.SearchAtWithState(haystack, at, state.backtracker)
 }
 
 // findIndicesCharClassSearcher searches using char_class+ searcher - zero alloc.
@@ -1179,7 +1177,7 @@ func (e *Engine) findIndicesNFAAtWithState(haystack []byte, at int, state *Searc
 	atomic.AddUint64(&e.stats.NFASearches, 1)
 
 	// BoundedBacktracker can be used for Find operations only when safe
-	useBT := e.boundedBacktracker != nil && !e.canMatchEmpty
+	useBT := e.canUseBacktrackerForFind()
 
 	// Use prefilter candidate loop — safe unless partial coverage (overflow).
 	// Partial-coverage prefilters would miss unrepresented branches.
@@ -1251,34 +1249,18 @@ func (e *Engine) findIndicesBoundedBacktrackerAtWithState(haystack []byte, at in
 	// V11-002 ASCII optimization.
 	// For start-anchored patterns, limit the IsASCII check to a small prefix
 	// to avoid O(n) scan of the entire input when only position 0 matters.
-	if e.asciiBoundedBacktracker != nil {
-		asciiCheck := remaining
-		if e.isStartAnchored && len(asciiCheck) > 4096 {
-			asciiCheck = asciiCheck[:4096]
-		}
-		if simd.IsASCII(asciiCheck) {
-			if !e.asciiBoundedBacktracker.CanHandle(len(remaining)) {
-				// Bidirectional DFA: O(n) vs PikeVM's O(n*states)
-				if e.dfa != nil && e.reverseDFA != nil {
-					return e.findIndicesBidirectionalDFALongest(haystack, at, state)
-				}
-				// V12 Windowed BoundedBacktracker for ASCII path
-				maxInput := e.asciiBoundedBacktracker.MaxInputSize()
-				if maxInput > 0 && len(remaining) > maxInput {
-					window := remaining[:maxInput]
-					start, end, found := e.asciiBoundedBacktracker.SearchWithState(window, state.backtracker)
-					if found {
-						return at + start, at + end, true
-					}
-				}
-				return state.pikevm.SearchWithSlotTableAt(haystack, at, nfa.SearchModeFind)
+	// That shortcut is unsafe because an anchored match can consume the entire input.
+	if e.asciiBoundedBacktracker != nil && simd.IsASCII(remaining) {
+		if !e.asciiBoundedBacktracker.CanHandle(len(remaining)) {
+			// Bidirectional DFA: O(n) vs PikeVM's O(n*states)
+			if e.dfa != nil && e.reverseDFA != nil {
+				return e.findIndicesBidirectionalDFALongest(haystack, at, state)
 			}
-			start, end, found := e.asciiBoundedBacktracker.SearchWithState(remaining, state.backtracker)
-			if found {
-				return at + start, at + end, true
-			}
-			return -1, -1, false
+			// V12 Windowed BoundedBacktracker for ASCII path
+			// A truncated window could clip a match or create a false end assertion.
+			return state.pikevm.SearchWithSlotTableAt(haystack, at, nfa.SearchModeFind)
 		}
+		return e.asciiBoundedBacktracker.SearchAtWithState(haystack, at, state.backtracker)
 	}
 
 	if !e.boundedBacktracker.CanHandle(len(remaining)) {
@@ -1287,20 +1269,9 @@ func (e *Engine) findIndicesBoundedBacktrackerAtWithState(haystack []byte, at in
 			return e.findIndicesBidirectionalDFALongest(haystack, at, state)
 		}
 		// V12 Windowed BoundedBacktracker fallback
-		maxInput := e.boundedBacktracker.MaxInputSize()
-		if maxInput > 0 && len(remaining) > maxInput {
-			window := remaining[:maxInput]
-			start, end, found := e.boundedBacktracker.SearchWithState(window, state.backtracker)
-			if found {
-				return at + start, at + end, true
-			}
-		}
+		// A truncated window could clip a match or create a false end assertion.
 		return state.pikevm.SearchWithSlotTableAt(haystack, at, nfa.SearchModeFind)
 	}
 
-	start, end, found := e.boundedBacktracker.SearchWithState(remaining, state.backtracker)
-	if found {
-		return at + start, at + end, true
-	}
-	return -1, -1, false
+	return e.boundedBacktracker.SearchAtWithState(haystack, at, state.backtracker)
 }

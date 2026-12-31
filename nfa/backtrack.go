@@ -1,5 +1,7 @@
 package nfa
 
+import "unicode/utf8"
+
 // BoundedBacktracker implements a bounded backtracking regex matcher.
 // It uses generation-based visited tracking with uint8 for (state, position) pairs,
 // providing 4x memory efficiency over uint32 tracking while maintaining O(1) reset.
@@ -203,6 +205,9 @@ func (b *BoundedBacktracker) IsMatch(haystack []byte) bool {
 // IsMatchWithState returns true if the pattern matches anywhere in the haystack.
 // This method uses external state and IS thread-safe when each goroutine uses its own state.
 func (b *BoundedBacktracker) IsMatchWithState(haystack []byte, state *BacktrackerState) bool {
+	if b.nfa.IsAlwaysAnchored() {
+		return b.IsMatchAnchoredWithState(haystack, state)
+	}
 	if !b.CanHandle(len(haystack)) {
 		return false // Caller should use PikeVM instead
 	}
@@ -210,7 +215,7 @@ func (b *BoundedBacktracker) IsMatchWithState(haystack []byte, state *Backtracke
 	b.reset(state, len(haystack))
 
 	// Try to match starting at each position (unanchored)
-	for startPos := 0; startPos <= len(haystack); startPos++ {
+	for startPos := 0; startPos <= len(haystack); startPos = b.nextStart(haystack, startPos) {
 		if b.backtrackWithState(haystack, startPos, b.nfa.StartAnchored(), state) {
 			return true
 		}
@@ -262,6 +267,15 @@ func (b *BoundedBacktracker) SearchAt(haystack []byte, at int) (int, int, bool) 
 // Returns (start, end, true) if found, (-1, -1, false) otherwise.
 // This method uses external state and IS thread-safe when each goroutine uses its own state.
 func (b *BoundedBacktracker) SearchAtWithState(haystack []byte, at int, state *BacktrackerState) (int, int, bool) {
+	anchored := b.nfa.IsAlwaysAnchored()
+	if at < 0 || at > len(haystack) || (anchored && at > 0) {
+		return -1, -1, false
+	}
+	// Skip only the interior of a valid rune. Stray continuation bytes count as individual runes.
+	for b.nfa.IsUTF8() && at < len(haystack) && !utf8.RuneStart(haystack[at]) && isInsideValidSequence(haystack, at) {
+		at++
+	}
+
 	// Use span-based sizing: only the remaining portion [at, len(haystack)]
 	// needs visited table entries. This matches Rust regex's Input span model
 	// (backtrack.rs line 1848: haylen = input.get_span().len()).
@@ -276,7 +290,7 @@ func (b *BoundedBacktracker) SearchAtWithState(haystack []byte, at int, state *B
 	state.SpanStart = at // Visited table positions are relative to this offset
 
 	// Try to match starting at each position from 'at'
-	for startPos := at; startPos <= len(haystack); startPos++ {
+	for startPos := at; startPos <= len(haystack); startPos = b.nextStart(haystack, startPos) {
 		var end int
 		if state.Longest {
 			end = b.backtrackFindLongestWithState(haystack, startPos, b.nfa.StartAnchored(), state)
@@ -285,6 +299,9 @@ func (b *BoundedBacktracker) SearchAtWithState(haystack []byte, at int, state *B
 		}
 		if end >= 0 {
 			return startPos, end, true
+		}
+		if anchored {
+			break
 		}
 		// O(1) reset: increment generation instead of O(n) array clear
 		// This is the key optimization that makes Search fast on large inputs
@@ -586,6 +603,13 @@ func (b *BoundedBacktracker) backtrackFindLongestWithState(haystack []byte, pos 
 	return -1
 }
 
+func (b *BoundedBacktracker) nextStart(haystack []byte, pos int) int {
+	if !b.nfa.IsUTF8() || pos == len(haystack) {
+		return pos + 1
+	}
+	return pos + runeWidth(haystack[pos:])
+}
+
 // runeWidth returns the width in bytes of the first UTF-8 rune in b.
 // Returns 0 if b is empty.
 func runeWidth(b []byte) int {
@@ -593,18 +617,10 @@ func runeWidth(b []byte) int {
 		return 0
 	}
 	// Fast path for ASCII
-	if b[0] < 0x80 {
+	if b[0] < utf8.RuneSelf {
 		return 1
 	}
 	// Multi-byte UTF-8
-	switch {
-	case b[0]&0xE0 == 0xC0 && len(b) >= 2:
-		return 2
-	case b[0]&0xF0 == 0xE0 && len(b) >= 3:
-		return 3
-	case b[0]&0xF8 == 0xF0 && len(b) >= 4:
-		return 4
-	default:
-		return 1 // Invalid UTF-8, treat as single byte
-	}
+	_, width := utf8.DecodeRune(b)
+	return width // Invalid UTF-8, treat as single byte
 }
