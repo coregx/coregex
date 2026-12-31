@@ -470,20 +470,10 @@ const (
 	// where Teddy's SIMD approach becomes impractical.
 	UseAhoCorasick
 
-	// UseAnchoredLiteral uses specialized O(1) matching for anchored prefix.*suffix patterns.
-	// Selected for:
-	//   - Patterns matching: ^prefix.*[charclass+]suffix$
-	//   - Both start (^) and end ($) anchored
-	//   - Contains .* or .+ wildcard
-	//   - Has literal suffix (e.g., ".php", ".txt")
-	//   - Optional prefix literal and charclass bridge
-	//   - Speedup: 50-90x over stdlib by avoiding NFA/DFA entirely
-	//
-	// Algorithm (all O(1) or O(k) operations):
-	//   1. O(1) length check (MinLength)
-	//   2. O(k) prefix check (bytes.HasPrefix equivalent)
-	//   3. O(k) suffix check (bytes.HasSuffix equivalent)
-	//   4. O(m) charclass bridge verification (if required)
+	// UseAnchoredLiteral matches whole-text patterns such as ^prefix.*suffix$.
+	// It checks the literal ends, verifies an optional ASCII character class
+	// before the suffix, and scans for LF when the wildcard excludes it.
+	// The wildcard may be .* or .+, and the prefix may be empty.
 	//
 	// Examples:
 	//   - ^/.*[\w-]+\.php$ → prefix="/", suffix=".php", charclass=[\w-]
@@ -1733,12 +1723,11 @@ func SelectStrategy(n *nfa.NFA, re *syntax.Regexp, literals *literal.Seq, config
 	// Both cases benefit from skipping DFA - match position is fully determined.
 	if isStartAnchored {
 		// HIGHEST PRIORITY: Check for anchored literal patterns (^prefix.*suffix$)
-		// These patterns can use O(1) specialized matching (50-90x faster than stdlib).
 		// Detection via DetectAnchoredLiteral analyzes AST for:
-		//   - Both anchors (^ and $)
+		//   - Both text anchors (\A and \z, or ^ and $ outside multiline mode)
 		//   - Wildcard (.* or .+)
 		//   - Literal suffix (required)
-		//   - Optional prefix and charclass bridge
+		//   - Optional literal prefix and ASCII charclass bridge
 		// Reference: https://github.com/coregx/coregex/issues/79
 		if isEndAnchored && DetectAnchoredLiteral(re) != nil {
 			return UseAnchoredLiteral
@@ -1870,7 +1859,7 @@ var strategyReasons = map[Strategy]string{
 	UseCompositeSearcher:      "sequential lookup tables for concatenated char classes (5-6x faster than BoundedBacktracker)",
 	UseDigitPrefilter:         "SIMD digit scanner for digit-lead alternation patterns (5-10x for IP address patterns)",
 	UseAhoCorasick:            "Aho-Corasick automaton for large literal alternations (50-500x for >32 pattern sets)",
-	UseAnchoredLiteral:        "O(1) specialized matching for ^prefix.*suffix$ patterns (50-90x faster than stdlib)",
+	UseAnchoredLiteral:        "Direct literal and wildcard checks for ^prefix.*suffix$ patterns",
 	UseMultilineReverseSuffix: "line-aware suffix prefilter for multiline patterns (5-20x for (?m)^.*\\.php patterns)",
 }
 

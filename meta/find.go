@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 
 	"github.com/coregx/coregex/prefilter"
-	"github.com/coregx/coregex/simd"
 )
 
 // Find returns the first match in the haystack, or nil if no match.
@@ -105,7 +104,7 @@ func (e *Engine) findAtZero(haystack []byte) *Match {
 	}
 }
 
-// findAnchoredLiteral uses O(1) specialized matching for ^prefix.*suffix$ patterns.
+// findAnchoredLiteral uses specialized matching for ^prefix.*suffix$ patterns.
 // Returns a Match spanning the entire input if it matches (since pattern is fully anchored).
 func (e *Engine) findAnchoredLiteral(haystack []byte) *Match {
 	if MatchAnchoredLiteral(haystack, e.anchoredLiteralInfo) {
@@ -465,27 +464,14 @@ func (e *Engine) findBoundedBacktracker(haystack []byte) *Match {
 
 	atomic.AddUint64(&e.stats.NFASearches, 1)
 
-	// V11-002 ASCII optimization
-	if e.asciiBoundedBacktracker != nil && simd.IsASCII(haystack) {
-		if !e.asciiBoundedBacktracker.CanHandle(len(haystack)) {
-			return e.findNFA(haystack)
-		}
-		state := e.getSearchState()
-		start, end, found := e.asciiBoundedBacktracker.SearchWithState(haystack, state.backtracker)
-		e.putSearchState(state)
-		if !found {
-			return nil
-		}
-		return NewMatch(start, end, haystack)
-	}
-
-	if !e.boundedBacktracker.CanHandle(len(haystack)) {
+	bt := e.backtrackerForInput(haystack)
+	if !bt.CanHandle(len(haystack)) {
 		return e.findNFA(haystack)
 	}
 
 	state := e.getSearchState()
 	defer e.putSearchState(state)
-	start, end, found := e.boundedBacktracker.SearchWithState(haystack, state.backtracker)
+	start, end, found := bt.SearchWithState(haystack, state.backtracker)
 	if !found {
 		return nil
 	}

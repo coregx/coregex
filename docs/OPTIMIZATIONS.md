@@ -29,58 +29,34 @@ These algorithms are critical to coregex's competitive advantage and **MUST NOT 
 
 **Pattern types**: Anchored patterns with prefix literals, wildcards, and suffix literals like `^/.*[\w-]+\.php$`
 
-### Algorithm
-
-AnchoredLiteral uses **O(1) specialized matching** for patterns that match the form `^prefix.*charclass*suffix$`.
-
-```go
-type AnchoredLiteralInfo struct {
-    Prefix         []byte       // Required prefix literal (e.g., "/")
-    Suffix         []byte       // Required suffix literal (e.g., ".php")
-    CharClassTable *[256]bool   // Optional char class bridge (e.g., [\w-])
-    CharClassMin   int          // Minimum chars for bridge
-    WildcardMin    int          // Minimum wildcard length
-    MinLength      int          // Total minimum length
-}
-
-func MatchAnchoredLiteral(info *AnchoredLiteralInfo, haystack []byte) bool {
-    // O(1) length check
-    if len(haystack) < info.MinLength {
-        return false
-    }
-    // O(k) prefix check
-    if !bytes.HasPrefix(haystack, info.Prefix) {
-        return false
-    }
-    // O(k) suffix check
-    if !bytes.HasSuffix(haystack, info.Suffix) {
-        return false
-    }
-    // O(m) charclass bridge verification
-    if info.CharClassTable != nil {
-        // Verify bridge characters satisfy char class
-    }
-    return true
-}
-```
-
-### Why faster than stdlib (and Rust)
-
-1. **No NFA/DFA execution**: Direct byte comparisons vs state machine
-2. **Early rejection**: Length check rejects 99%+ of non-matches in O(1)
-3. **No backtracking**: Deterministic O(n) worst case
-4. **Cache-friendly**: Sequential memory access for prefix/suffix
-
 ### Pattern detection
 
-Strategy selection (`meta/strategy.go`) detects anchored literal patterns:
+`DetectAnchoredLiteral` requires whole-text anchors, an optional literal prefix,
+one `.*` or `.+` wildcard, an optional ASCII character class repeated with `+`,
+and a literal suffix. The detector reads the wildcard's own dotall setting,
+including scoped flags such as `(?s:.*)`.
 
-```go
-func DetectAnchoredLiteral(re *syntax.Regexp) *AnchoredLiteralInfo {
-    // Returns non-nil if pattern matches ^prefix.*charclass*suffix$ form
-    // Supports: literal prefix, .*/+ wildcard, charclass+ bridge, literal suffix
-}
-```
+Case-folded literals, literal U+FFFD, non-ASCII classes, line anchors, and
+captures use other strategies. U+FFFD can match a single invalid UTF-8 byte,
+so comparing its three-byte encoding would miss valid matches.
+
+### Algorithm
+
+1. Check the minimum byte length and compare the UTF-8 prefix and suffix.
+2. If a character class precedes the suffix, verify its required final byte.
+   Reserve at least one byte for `.+`. The literal and ASCII class boundaries
+   guarantee that a nonempty wildcard spans at least one decoded rune.
+3. If the wildcard excludes newlines and the class can consume them, extend
+   the class backwards as far as the wildcard minimum permits. This leaves
+   the shortest possible wildcard. For example, `^a.*[\s]+b$` matches
+   `"a\n\nb"` because the class can consume both newlines. In `"a\nx\nb"`,
+   the `x` forces the first newline into the wildcard.
+4. For a non-dotall wildcard, use `bytes.IndexByte` to reject any remaining
+   newline in the wildcard span.
+
+`MatchAnchoredLiteral` allocates no memory. For a fixed pattern, dotall
+matching checks only the ends. Other matches take linear time in the worst
+case, with early rejection on length, prefix, suffix, or class mismatch.
 
 ### Benchmark data
 

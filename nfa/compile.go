@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp/syntax"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/coregx/coregex/internal/conv"
 )
@@ -248,7 +249,11 @@ func (c *Compiler) compileLiteral(re *syntax.Regexp) (start, end StateID, err er
 
 	for _, r := range runes {
 		switch {
-		case r == '\uFFFD' && !foldCase:
+		case !utf8.ValidRune(r):
+			// Escaped surrogates can occur in the AST but never in decoded input.
+			return c.compileNoMatch()
+		case r == utf8.RuneError:
+			// U+FFFD matches invalid bytes even when case folding is enabled.
 			nextState, err := c.compileRuneFFFD(prev, &first)
 			if err != nil {
 				return InvalidState, InvalidState, err
