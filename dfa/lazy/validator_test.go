@@ -125,3 +125,35 @@ func TestComputeStateKeyFull(t *testing.T) {
 		t.Error("same inputs must produce same key")
 	}
 }
+
+// TestLookInvalidUTF8_ByteClassesPreserveValidatorTransitions verifies that every
+// pair of bytes placed in the same ByteClasses equivalence class by AddLook(LookInvalidUTF8)
+// produces identical (nextState, quit) transitions across all validator states VS0..VS8.
+func TestLookInvalidUTF8_ByteClassesPreserveValidatorTransitions(t *testing.T) {
+	b := nfa.NewBuilder()
+	m := b.AddMatch()
+	l := b.AddLook(nfa.LookInvalidUTF8, m)
+	b.SetStarts(l, l)
+	n, err := b.Build()
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	bc := n.ByteClasses()
+
+	for vs := uint8(VS0); vs <= VS8; vs++ {
+		for a := 0; a < 256; a++ {
+			nextA, quitA := ValidatorTransition(vs, byte(a))
+			classA := bc.Get(byte(a))
+			for c := a + 1; c < 256; c++ {
+				if bc.Get(byte(c)) != classA {
+					continue
+				}
+				nextC, quitC := ValidatorTransition(vs, byte(c))
+				if nextA != nextC || quitA != quitC {
+					t.Fatalf("VS%d: bytes 0x%02X and 0x%02X share class %d, but ValidatorTransition = (VS%d,%v) vs (VS%d,%v)",
+						vs, a, c, classA, nextA, quitA, nextC, quitC)
+				}
+			}
+		}
+	}
+}

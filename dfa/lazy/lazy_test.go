@@ -807,3 +807,63 @@ func TestIssue15_CaptureGroupIsMatch(t *testing.T) {
 		})
 	}
 }
+
+// TestLazyDFA_LookAssertionCacheOrder is a regression test ensuring that lazy DFA
+// transitions cached per ByteClasses equivalence class cannot poison subsequent
+// searches for look assertions (\b, \B, (?m)^, (?m)$, LookInvalidUTF8).
+func TestLazyDFA_LookAssertionCacheOrder(t *testing.T) {
+	tests := []struct {
+		name    string
+		pattern string
+		inputA  string
+		inputB  string
+	}{
+		{"word_boundary_ip_eq_vs_word", `\b(?P<ip>(?:\d{1,3}\.){3}\d{1,3})\b`, "=192.168.10.42", "x192.168.10.42"},
+		{"word_boundary_ip_client_eq", `\b(?P<ip>(?:\d{1,3}\.){3}\d{1,3})\b`, "client=192.168.10.42 ok", "client192.168.10.42 ok"},
+		{"non_word_boundary", `\B1`, "x1", "=1"},
+		{"multiline_start_lf_vs_space", `(?m)^(?:\d{1,3}\.){3}\d{1,3}`, "\n1.2.3.4", " 1.2.3.4"},
+		{"multiline_start_space_lf", `(?m)^(?:\d{1,3}\.){3}\d{1,3}`, " \n1.2.3.4", "  1.2.3.4"},
+		{"multiline_end_lf_vs_space", `(?m)1$`, "1\n", "1 "},
+		{"invalid_utf8_overlong_vs_valid", "\uFFFD", "\xC0\x80", "\xC2\x80"},
+		{"invalid_utf8_e0_overlong_vs_valid", "\uFFFD", "\xE0\x90\x80", "\xE0\xA0\x80"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stdRe := regexp.MustCompile(tt.pattern)
+			dfa, err := CompilePattern(tt.pattern)
+			if err != nil {
+				t.Fatalf("CompilePattern(%q) error: %v", tt.pattern, err)
+			}
+
+			sequences := [][]string{
+				{tt.inputA, tt.inputB, tt.inputA},
+				{tt.inputB, tt.inputA, tt.inputB},
+			}
+			for seqIdx, seq := range sequences {
+				cacheIsMatch := dfa.NewCache()
+				cacheFind := dfa.NewCache()
+				for step, in := range seq {
+					wantMatch := stdRe.MatchString(in)
+					gotMatch := dfa.IsMatch(cacheIsMatch, []byte(in))
+					if gotMatch != wantMatch {
+						t.Errorf("seq %d step %d IsMatch(%q, %q) = %v, stdlib = %v",
+							seqIdx, step, tt.pattern, in, gotMatch, wantMatch)
+					}
+
+					stdLoc := stdRe.FindStringIndex(in)
+					wantFound := stdLoc != nil
+					gotEnd := dfa.Find(cacheFind, []byte(in))
+					gotFound := gotEnd >= 0
+					if gotFound != wantFound {
+						t.Errorf("seq %d step %d Find(%q, %q) found=%v (end=%d), stdlib=%v",
+							seqIdx, step, tt.pattern, in, gotFound, gotEnd, stdLoc)
+					} else if wantFound && gotEnd != stdLoc[1] {
+						t.Errorf("seq %d step %d Find(%q, %q) end=%d, stdlib=%d",
+							seqIdx, step, tt.pattern, in, gotEnd, stdLoc[1])
+					}
+				}
+			}
+		})
+	}
+}
