@@ -18,6 +18,9 @@ type CompositeSequenceDFA struct {
 	// byteToClass maps each byte to its equivalence class
 	byteToClass [256]byte
 
+	// Keep byte signatures only when a middle part can consume a new start.
+	restartMasks *[256]uint16
+
 	// numClasses is the number of byte equivalence classes
 	numClasses int
 
@@ -46,11 +49,12 @@ func NewCompositeSequenceDFA(re *syntax.Regexp) *CompositeSequenceDFA {
 	// and maxMatch == 0 (unbounded). Bounded maxMatch (e.g., bare \w with
 	// maxMatch=1, or \w{2,8}) requires counting characters per part, which
 	// the DFA doesn't support — fall back to CompositeSearcher backtracking.
+	// The single metMin bit can only represent a minimum of one.
 	for _, p := range parts {
-		if p.minMatch == 0 {
+		if p.minMatch != 1 {
 			return nil // Star quantifiers need more complex handling
 		}
-		if p.maxMatch > 0 {
+		if p.maxMatch != 0 {
 			return nil // Bounded max requires character counting
 		}
 	}
@@ -66,12 +70,19 @@ func NewCompositeSequenceDFA(re *syntax.Regexp) *CompositeSequenceDFA {
 func (d *CompositeSequenceDFA) buildByteClasses(parts []*charClassPart) {
 	// classSignature[byte] = which parts this byte matches (as a bitmask)
 	var signatures [256]uint16
+	var overlap bool
 	for i, part := range parts {
 		for b := 0; b < 256; b++ {
 			if part.membership[b] {
 				signatures[b] |= 1 << i
+				if i > 0 && i < len(parts)-1 && parts[0].membership[b] {
+					overlap = true
+				}
 			}
 		}
+	}
+	if overlap {
+		d.restartMasks = new(signatures)
 	}
 
 	// Group bytes by signature
@@ -396,9 +407,27 @@ func (d *CompositeSequenceDFA) SearchAt(haystack []byte, at int) (int, int, bool
 		start = pos - 1
 
 	nextStart:
+		if d.restartMasks != nil && start+1 < n {
+			start = d.findRestartStart(haystack, matchStart, start)
+		}
 	}
 
 	return -1, -1, false
+}
+
+// findRestartStart traces backward from the dead byte at start+1 to find the
+// earliest byte after matchStart that can start in part 0 and survive start+1.
+// A later start can't finish while the original path is still live.
+func (d *CompositeSequenceDFA) findRestartStart(haystack []byte, matchStart, start int) int {
+	masks := d.restartMasks
+	viable := masks[haystack[start+1]]
+	for i := start; i > matchStart && viable != 0; i-- {
+		viable = masks[haystack[i]] & (viable | viable>>1)
+		if viable&1 != 0 {
+			start = i - 1
+		}
+	}
+	return start
 }
 
 // firstPartClasses returns a lookup table indicating which bytes can start a match.
@@ -420,10 +449,10 @@ func IsCompositeSequenceDFAPattern(re *syntax.Regexp) bool {
 
 	// Check all parts have minMatch >= 1 and maxMatch == 0 (unbounded)
 	for _, p := range parts {
-		if p.minMatch == 0 {
+		if p.minMatch != 1 {
 			return false
 		}
-		if p.maxMatch > 0 {
+		if p.maxMatch != 0 {
 			return false
 		}
 	}

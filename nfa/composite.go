@@ -2,6 +2,7 @@ package nfa
 
 import (
 	"regexp/syntax"
+	"unicode/utf8"
 )
 
 // CompositeSearcher is a specialized searcher for concatenated character class patterns.
@@ -83,7 +84,7 @@ func extractCompositeCharClassParts(re *syntax.Regexp) []*charClassPart {
 
 // extractSinglePart extracts a single char class part from a quantified char class.
 func extractSinglePart(re *syntax.Regexp) *charClassPart {
-	if re == nil {
+	if !isValidCompositePart(re) {
 		return nil
 	}
 
@@ -93,36 +94,24 @@ func extractSinglePart(re *syntax.Regexp) *charClassPart {
 	switch re.Op {
 	case syntax.OpPlus:
 		// cc+ → minMatch=1, maxMatch=unlimited (0 means unlimited)
-		if len(re.Sub) != 1 {
-			return nil
-		}
 		charClass = re.Sub[0]
 		minMatch = 1
 		maxMatch = 0
 
 	case syntax.OpStar:
 		// cc* → minMatch=0, maxMatch=unlimited
-		if len(re.Sub) != 1 {
-			return nil
-		}
 		charClass = re.Sub[0]
 		minMatch = 0
 		maxMatch = 0
 
 	case syntax.OpQuest:
 		// cc? → minMatch=0, maxMatch=1
-		if len(re.Sub) != 1 {
-			return nil
-		}
 		charClass = re.Sub[0]
 		minMatch = 0
 		maxMatch = 1
 
 	case syntax.OpRepeat:
 		// cc{n,m} → minMatch=n, maxMatch=m
-		if len(re.Sub) != 1 {
-			return nil
-		}
 		charClass = re.Sub[0]
 		minMatch = re.Min
 		maxMatch = re.Max
@@ -137,20 +126,11 @@ func extractSinglePart(re *syntax.Regexp) *charClassPart {
 		return nil
 	}
 
-	// Validate that the inner is a char class
-	if charClass.Op != syntax.OpCharClass {
-		return nil
-	}
-
 	// Build membership table
 	var membership [256]bool
 	runes := charClass.Rune
 	for i := 0; i < len(runes); i += 2 {
 		lo, hi := runes[i], runes[i+1]
-		// Only support ASCII for now
-		if lo > 255 || hi > 255 {
-			return nil
-		}
 		for r := lo; r <= hi; r++ {
 			membership[byte(r)] = true
 		}
@@ -281,20 +261,33 @@ func isValidCompositePart(re *syntax.Regexp) bool {
 		if len(re.Sub) != 1 {
 			return false
 		}
-		return re.Sub[0].Op == syntax.OpCharClass
+		re = re.Sub[0]
 
 	case syntax.OpRepeat:
 		// Must have exactly one sub which is a char class
-		if len(re.Sub) != 1 {
+		if len(re.Sub) != 1 || re.Max == 0 { // 0 means unlimited in charClassPart
 			return false
 		}
-		return re.Sub[0].Op == syntax.OpCharClass
+		re = re.Sub[0]
 
 	case syntax.OpCharClass:
 		// Bare char class (implicit {1,1})
-		return true
 
 	default:
 		return false
 	}
+
+	// Validate that the inner is a char class
+	if re.Op != syntax.OpCharClass {
+		return false
+	}
+
+	// Only support ASCII for now
+	// regexp/syntax already expands case folds into the class ranges.
+	for _, r := range re.Rune {
+		if r >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
