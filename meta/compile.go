@@ -445,42 +445,18 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 	// Compile optimized NFA variants for patterns with '.'
 	asciiNFAEngine, asciiBT, runeNFAEngine := buildDotOptimizedNFAs(re, config)
 
-	// Extract literals for prefiltering
-	// NOTE: Don't build prefilter for start-anchored patterns (^...).
-	// A prefilter for "^abc" would find "abc" anywhere in input, bypassing the anchor.
-	// The prefilter's IsComplete() would return true, causing false positives.
-	var literals *literal.Seq
-	var pf prefilter.Prefilter
 	isStartAnchored := nfaEngine.IsAlwaysAnchored()
-	if config.EnablePrefilter && !isStartAnchored {
-		extractor := literal.New(literal.ExtractorConfig{
-			MaxLiterals:   config.MaxLiterals,
-			MaxLiteralLen: 64,
-			MaxClassSize:  10,
-		})
-		literals = extractor.ExtractPrefixes(re)
-
-		// Build prefilter from prefix literals
-		if literals != nil && !literals.IsEmpty() {
-			builder := prefilter.NewBuilder(literals, nil)
-			pf = builder.Build()
-		}
-	}
-
-	// Debug: log extracted literals (prefixes + suffixes)
+	literals, pf := buildPrefixPrefilter(re, config, isStartAnchored)
 	debugLiterals("prefixes", literals)
 	debugSuffixes(re, config, isStartAnchored)
 
-	// Select strategy (pass re for anchor detection)
 	strategy := SelectStrategy(nfaEngine, re, literals, config)
-
 	pf, strategy = adjustForAnchors(pf, strategy, re)
 
 	// PikeVMs run on the rune NFA when available: sparse dispatch replaces
 	// ~9 split states with a single sparse state, giving O(1) byte dispatch
 	// per '.'. Search-time PikeVMs are owned by the per-goroutine SearchState
 	// (see Engine.skipPikeVM); this one is only used below, at compile time.
-	// NOTE: hasMultilineLineAnchor and hasAnchorAssertions are defined in strategy.go
 	pikevmNFA := nfaEngine
 	if runeNFAEngine != nil {
 		pikevmNFA = runeNFAEngine
@@ -499,19 +475,11 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 	charClassResult := buildCharClassSearchers(strategy, re, nfaEngine, pikevmNFA)
 	strategy = charClassResult.finalStrategy
 
-	// Debug: log engines built
 	debugEngine("PikeVM", true, "")
 	debugEngine("OnePass DFA", onePassRes != nil, "not worth it or not anchored")
 	debugEngine("lazy DFA", engines.dfa != nil, "strategy does not need DFA")
 	debugEngine("reverse DFA", engines.reverseDFA != nil, "")
-
-	// Debug: log final strategy selection
 	debugStrategy(re, strategy, nfaEngine.States(), literals, "")
-
-	// Prefilter selection: Slim Teddy (2-32 patterns), AC DFA (>32 patterns).
-	// FatTeddy replaced by AC for >32 patterns (130x faster, zero false positives).
-
-	// Debug: log prefilter selection
 	debugPrefilter(pf)
 
 	// Check if pattern can match empty string.
@@ -519,39 +487,14 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 	// because its greedy semantics give wrong results for patterns like (?:|a)*
 	canMatchEmpty := pikevm.IsMatch(nil)
 
-	// Check if Phase 3 (SearchAtAnchored) is needed in bidirectional DFA search.
-	// Phase 3 re-scans from confirmed start with greedy semantics. Only needed when
-	// Extract first-byte prefilter for anchored patterns.
-	// This enables O(1) early rejection for non-matching inputs.
-	// Only useful for start-anchored patterns where we only check position 0.
+	// Only the anchored backtracker uses these early rejection checks.
 	var anchoredFirstBytes *nfa.FirstByteSet
+	var anchoredSuffix []byte
 	if isStartAnchored && strategy == UseBoundedBacktracker {
-		fb := nfa.ExtractFirstBytes(re)
-		if fb != nil && fb.IsUseful() {
+		if fb := nfa.ExtractFirstBytes(re); fb != nil && fb.IsUseful() {
 			anchoredFirstBytes = fb
 		}
-	}
-
-	// Extract suffix literal for fully-anchored patterns (both ^ and $).
-	// This enables O(1) early rejection via bytes.HasSuffix check.
-	// For patterns like ^/.*\.php$, reject inputs not ending with ".php".
-	// NOTE: Only works for end-anchored patterns! Non-end-anchored like ^/.*\.php
-	// can match /foo.php/bar (matching /foo.php), so suffix check would be wrong.
-	var anchoredSuffix []byte
-	isEndAnchored := nfa.IsPatternEndAnchored(re)
-	if isStartAnchored && isEndAnchored && strategy == UseBoundedBacktracker {
-		suffixExtractor := literal.New(literal.ExtractorConfig{
-			MaxLiterals:   config.MaxLiterals,
-			MaxLiteralLen: 64,
-			MaxClassSize:  10,
-		})
-		suffixLiterals := suffixExtractor.ExtractSuffixes(re)
-		if suffixLiterals != nil && !suffixLiterals.IsEmpty() {
-			lcs := suffixLiterals.LongestCommonSuffix()
-			if len(lcs) >= config.MinLiteralLen {
-				anchoredSuffix = lcs
-			}
-		}
+		anchoredSuffix = extractAnchoredSuffix(re, config)
 	}
 
 	// Build Aho-Corasick fallback for Fat Teddy patterns.
@@ -570,11 +513,7 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 		}
 	}
 
-	// Extract AnchoredLiteralInfo for UseAnchoredLiteral strategy.
-	// This enables O(1) specialized matching for ^prefix.*suffix$ patterns.
-	// The detection was already done in SelectStrategy, but we need the info
-	// for the execution path.
-	// Reference: https://github.com/coregx/coregex/issues/79
+	// Retain the literal bounds and wildcard mode for all match APIs.
 	var anchoredLiteralInfo *AnchoredLiteralInfo
 	if strategy == UseAnchoredLiteral {
 		anchoredLiteralInfo = DetectAnchoredLiteral(re)
@@ -585,9 +524,8 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 		}
 	}
 
-	// Initialize state pool for thread-safe concurrent searches
+	// The pool defers SearchState allocation until the first search (Issue #158).
 	numCaptures := nfaEngine.CaptureCount()
-
 	ssCfg := buildSearchStateConfig(pikevmNFA, numCaptures, engines, strategy, onePassRes != nil)
 
 	eng := &Engine{
@@ -625,14 +563,56 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 		stats:                          Stats{},
 	}
 
-	// Issue #158: Defer SearchState allocation to first search.
-	// The home state is NOT populated at compile time. Instead, it will be
-	// lazily created on the first search call via getSearchState(). This saves
-	// ~15-50 KB per compiled pattern for WAF workloads where patterns may be
-	// compiled but never searched (e.g., pattern sets loaded at startup).
-	// The sync.Pool in statePool handles subsequent allocations efficiently.
-
 	return eng, nil
+}
+
+// A complete prefix prefilter can return matches at any position, bypassing
+// the start anchor. Anchored patterns use their own checks at position zero.
+func buildPrefixPrefilter(re *syntax.Regexp, config Config, isStartAnchored bool) (*literal.Seq, prefilter.Prefilter) {
+	if isStartAnchored || !config.EnablePrefilter {
+		return nil, nil
+	}
+	extractor := literal.New(literal.ExtractorConfig{
+		MaxLiterals:   config.MaxLiterals,
+		MaxLiteralLen: 64,
+		MaxClassSize:  10,
+	})
+	literals := extractor.ExtractPrefixes(re)
+	if literals.IsEmpty() {
+		return literals, nil
+	}
+	return literals, prefilter.NewBuilder(literals, nil).Build()
+}
+
+// extractAnchoredSuffix finds a required byte suffix for early rejection.
+// Folded literals can be truncated during expansion or prepended verbatim to
+// an adjacent suffix. Neither yields a reliable byte suffix for HasSuffix.
+func extractAnchoredSuffix(re *syntax.Regexp, config Config) []byte {
+	if !nfa.IsPatternEndAnchored(re) || hasFoldCaseLiteral(re) {
+		return nil
+	}
+	extractor := literal.New(literal.ExtractorConfig{
+		MaxLiterals:   config.MaxLiterals,
+		MaxLiteralLen: 64,
+		MaxClassSize:  10,
+	})
+	suffix := extractor.ExtractSuffixes(re).LongestCommonSuffix()
+	if len(suffix) < config.MinLiteralLen {
+		return nil
+	}
+	return suffix
+}
+
+func hasFoldCaseLiteral(re *syntax.Regexp) bool {
+	if re.Op == syntax.OpLiteral && re.Flags&syntax.FoldCase != 0 {
+		return true
+	}
+	for _, sub := range re.Sub {
+		if hasFoldCaseLiteral(sub) {
+			return true
+		}
+	}
+	return false
 }
 
 // adjustForAnchors fixes prefilter for patterns with anchors.

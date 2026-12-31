@@ -6,10 +6,13 @@ package meta
 import (
 	"regexp"
 	"regexp/syntax"
+	"strings"
 	"testing"
+
+	"github.com/coregx/coregex/nfa"
 )
 
-func TestEncodeRuneToBytes_Unicode(t *testing.T) {
+func TestAnchoredLiteralUnicode(t *testing.T) {
 	tests := []struct {
 		name    string
 		pattern string
@@ -48,10 +51,7 @@ func TestEncodeRuneToBytes_Unicode(t *testing.T) {
 	}
 }
 
-// TestWave4_EncodeRuneToBytes_Direct directly tests encodeRuneToBytes for
-// all UTF-8 encoding lengths (1-byte, 2-byte, 3-byte, 4-byte).
-
-func TestEncodeRuneToBytes_Direct(t *testing.T) {
+func TestExtractLiteralUTF8(t *testing.T) {
 	tests := []struct {
 		name     string
 		r        rune
@@ -76,25 +76,22 @@ func TestEncodeRuneToBytes_Direct(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			buf := make([]byte, 4)
-			n := encodeRuneToBytes(tt.r, buf)
-			if n != tt.wantLen {
-				t.Errorf("encodeRuneToBytes(%U) length = %d, want %d", tt.r, n, tt.wantLen)
+			buf := extractLiteral(&syntax.Regexp{Op: syntax.OpLiteral, Rune: []rune{tt.r}})
+			if len(buf) != tt.wantLen {
+				t.Fatalf("extractLiteral(%U) length = %d, want %d", tt.r, len(buf), tt.wantLen)
 			}
 			if buf[0] != tt.wantByte {
-				t.Errorf("encodeRuneToBytes(%U) first byte = 0x%02X, want 0x%02X", tt.r, buf[0], tt.wantByte)
+				t.Errorf("extractLiteral(%U) first byte = 0x%02X, want 0x%02X", tt.r, buf[0], tt.wantByte)
 			}
 
 			// Verify round-trip
-			decoded := decodeUTF8(buf[:n])
+			decoded := decodeUTF8(buf)
 			if decoded != tt.r {
 				t.Errorf("round-trip: encoded %U, decoded %U", tt.r, decoded)
 			}
 		})
 	}
 }
-
-// decodeUTF8 is a test helper that decodes a UTF-8 byte sequence to a rune.
 
 func TestAnchoredLiteral_CharClassBridge(t *testing.T) {
 	// Patterns like ^prefix[charclass]+suffix$ exercise isCharClassPlus
@@ -129,10 +126,6 @@ func TestAnchoredLiteral_CharClassBridge(t *testing.T) {
 	}
 }
 
-// -----------------------------------------------------------------------------
-// 63. Exercise findall.go more paths — FindAllIndicesStreaming with callback.
-// -----------------------------------------------------------------------------
-
 func TestBuildCharClassTable_Branches(t *testing.T) {
 	// Non-charclass
 	t.Run("non_charclass", func(t *testing.T) {
@@ -143,44 +136,15 @@ func TestBuildCharClassTable_Branches(t *testing.T) {
 		}
 	})
 
-	// CharClass with range above 255
-	t.Run("above_255", func(t *testing.T) {
-		re := &syntax.Regexp{
-			Op:   syntax.OpCharClass,
-			Rune: []rune{0x100, 0x200}, // Range entirely above 255
+	for _, ranges := range [][]rune{
+		{0x7F, 0x80}, {0x80, 0xFF}, {250, 260}, {0x100, 0x200}, {'a', 'z', '中', '文'},
+	} {
+		re := &syntax.Regexp{Op: syntax.OpCharClass, Rune: ranges}
+		if got := buildCharClassTable(re); got != nil {
+			t.Errorf("expected non-ASCII ranges %U to be rejected", ranges)
 		}
-		got := buildCharClassTable(re)
-		if got == nil {
-			t.Fatal("expected non-nil table")
-		}
-		// All entries should be false since range is above 255
-		for i := 0; i < 256; i++ {
-			if got[i] {
-				t.Errorf("table[%d] should be false for range above 255", i)
-				break
-			}
-		}
-	})
-
-	// CharClass with range crossing 255 boundary
-	t.Run("cross_255", func(t *testing.T) {
-		re := &syntax.Regexp{
-			Op:   syntax.OpCharClass,
-			Rune: []rune{250, 260}, // Range crosses 255
-		}
-		got := buildCharClassTable(re)
-		if got == nil {
-			t.Fatal("expected non-nil table")
-		}
-		if !got[250] || !got[255] {
-			t.Error("expected table[250] and table[255] to be true")
-		}
-	})
+	}
 }
-
-// --- Test 81: DetectAnchoredLiteral edge cases ---
-// Covers: anchored_literal.go DetectAnchoredLiteral lines 66-163
-// Targets: <3 subs, multiple wildcards, optional before wildcard, charclass bridge
 
 func TestDetectAnchoredLiteral_Branches(t *testing.T) {
 	// Pattern with charclass bridge: ^.*[a-z]+world$
@@ -238,45 +202,145 @@ func TestDetectAnchoredLiteral_Branches(t *testing.T) {
 	})
 }
 
-// --- Test 82: FindAllIndicesStreaming start-anchored pattern (capacity=1 path) ---
-// Covers: findall.go findAllIndicesLoop lines 118-120 (isStartAnchored initCap=1)
+func TestAnchoredLiteralFallback(t *testing.T) {
+	patterns := []string{
+		`(?m)^foo.*bar$`, `(?m)\Afoo.*bar$`, `(?m)^foo.*bar\z`,
+		`(?i)^foo.*bar$`, `^(?i:foo).*bar$`, `^foo.*(?i:bar)$`,
+		`^\x{D800}.*a$`, `^a.*\x{DFFF}$`,
+		`^\x{FFFD}.*a$`, `^a.*\x{FFFD}$`, `^a.*[\p{L}]+b$`, `^a.*[é]+b$`,
+		`^a.*[^x]+b$`, `^a.*[^\s]+b$`, `^a.*[\x80-\xff]+b$`, `^a.*(?i:[a-z]+)b$`,
+		`^(foo).*bar$`, `^foo(.*)bar$`, `^foo.*(bar)$`, `^foo.*([a-z]+)bar$`,
+		`^foo.{1,}bar$`, `^foo.*[a-z]{1,}bar$`, `^.*foo.*bar$`, `^a?.*suffix$`,
+	}
+	for _, pattern := range patterns {
+		t.Run(pattern, func(t *testing.T) {
+			re, err := syntax.Parse(pattern, syntax.Perl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info := DetectAnchoredLiteral(re); info != nil {
+				t.Errorf("unexpected detection: %+v", info)
+			}
+			engine, err := Compile(pattern)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if engine.Strategy() == UseAnchoredLiteral {
+				t.Error("expected fallback from UseAnchoredLiteral")
+			}
+		})
+	}
+}
 
-func TestDetectAnchoredLiteral_MultipleWildcards(t *testing.T) {
-	re, err := syntax.Parse(`^.*foo.*bar$`, syntax.Perl)
+func TestAnchoredLiteralWildcardSplits(t *testing.T) {
+	tests := []struct {
+		pattern string
+		dotall  bool
+	}{
+		{`^é.*ÿ$`, false},
+		{`^é.+ÿ$`, false},
+		{`^é.*[\s]+ÿ$`, false},
+		{`^é.+[\s]+ÿ$`, false},
+		{`^é.*[\w-]+ÿ$`, false},
+		{`^é.+[\w-]+ÿ$`, false},
+		{`(?s)^é.*[\s]+ÿ$`, true},
+		{`^é(?s:.+)[\s]+ÿ$`, true},
+		{`(?s)^é(?-s:.*)[\s]+ÿ$`, false},
+		{`(?m)\Aé.*\d+ÿ\z`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.pattern, func(t *testing.T) {
+			re, err := syntax.Parse(tt.pattern, syntax.Perl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info := DetectAnchoredLiteral(re)
+			if info == nil || info.WildcardDotall != tt.dotall {
+				t.Fatalf("expected detection with dotall=%t, got %+v", tt.dotall, info)
+			}
+			if string(info.Prefix) != "é" || string(info.Suffix) != "ÿ" ||
+				info.MinLength != 4+info.WildcardMin+info.CharClassMin {
+				t.Fatalf("incorrect UTF-8 literals or bounds: %+v", info)
+			}
+			checkAnchoredLiteralSplits(t, regexp.MustCompile(tt.pattern), info)
+		})
+	}
+}
+
+// Enumerate short middles with the newline on either side of each possible
+// split. Empty pieces include all inputs shorter than three runes.
+func checkAnchoredLiteralSplits(t *testing.T, std *regexp.Regexp, info *AnchoredLiteralInfo) {
+	t.Helper()
+	pieces := []string{"", "x", "0", " ", "\n", "界", "\x80", "\xff"}
+	for _, first := range pieces {
+		for _, second := range pieces {
+			for _, third := range pieces {
+				input := []byte("é" + first + second + third + "ÿ")
+				if got, want := MatchAnchoredLiteral(input, info), std.Match(input); got != want {
+					t.Fatalf("MatchAnchoredLiteral(%q) = %t, stdlib = %t", input, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestMatchAnchoredLiteralAllocs(t *testing.T) {
+	re, err := syntax.Parse(`^a.+[\s]+b$`, syntax.Perl)
 	if err != nil {
 		t.Fatal(err)
 	}
 	info := DetectAnchoredLiteral(re)
-	if info != nil {
-		t.Logf("info: prefix=%q suffix=%q", info.Prefix, info.Suffix)
-	} else {
-		t.Log("nil (expected: multiple wildcards rejected)")
+	input := []byte("a" + strings.Repeat("界", 1024) + "\n\tb")
+	if info == nil || !MatchAnchoredLiteral(input, info) {
+		t.Fatal("expected an anchored match")
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		MatchAnchoredLiteral(input, info)
+	}); allocs != 0 {
+		t.Errorf("MatchAnchoredLiteral allocated %g times per call", allocs)
 	}
 }
 
-// --- Test 112: DetectAnchoredLiteral with non-literal between start and wildcard ---
-// Covers: anchored_literal.go lines 126-133 (optional before wildcard), 144-147 (non-charclass after wildcard)
-
-func TestDetectAnchoredLiteral_NonLiteralBeforeWildcard(t *testing.T) {
-	// Optional literal before wildcard: ^a?.*suffix$ -- the Quest sub has a literal
-	re, err := syntax.Parse(`^a?.*suffix$`, syntax.Perl)
-	if err != nil {
-		t.Fatal(err)
+func TestAnchoredLiteralOffsets(t *testing.T) {
+	tests := []struct {
+		pattern  string
+		input    string
+		strategy Strategy
+	}{
+		{`^é.+[\s]+ÿ$`, "é\x80\n\nÿ", UseAnchoredLiteral},
+		{`^é.+[\s]+ÿ$`, "é\n\nÿ", UseAnchoredLiteral},
+		{`(?s)^foo.*bar$`, "foo\nbar", UseAnchoredLiteral},
+		{`^/.*[\w-]+\.php$`, "/\n/a.php", UseAnchoredLiteral},
+		{`(?i)^a.*b$`, "a" + strings.Repeat("x", 4096) + "界B", UseBoundedBacktracker},
 	}
-	info := DetectAnchoredLiteral(re)
-	t.Logf("DetectAnchoredLiteral(^a?.*suffix$) = %v", info)
-
-	// Non-charclass between wildcard and suffix: ^.*\d+suffix$
-	re2, err := syntax.Parse(`^.*\d+suffix$`, syntax.Perl)
-	if err != nil {
-		t.Fatal(err)
+	for _, tt := range tests {
+		t.Run(tt.pattern, func(t *testing.T) {
+			engine, err := Compile(tt.pattern)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if engine.Strategy() != tt.strategy {
+				t.Fatalf("strategy = %s, want %s", engine.Strategy(), tt.strategy)
+			}
+			input := []byte(tt.input)
+			match := regexp.MustCompile(tt.pattern).Match(input)
+			for _, at := range []int{0, 1, len(input), len(input) + 1} {
+				want := at == 0 && match
+				m := engine.FindAt(input, at)
+				if (m != nil) != want || m != nil && (m.Start() != 0 || m.End() != len(input)) {
+					t.Errorf("FindAt(%d) = %v, want full match=%t", at, m, want)
+				}
+				start, end, found := engine.FindIndicesAt(input, at)
+				if found != want || found && (start != 0 || end != len(input)) {
+					t.Errorf("FindIndicesAt(%d) = (%d,%d,%t), want full match=%t", at, start, end, found, want)
+				}
+				if got := engine.FindSubmatchAt(input, at); (got != nil) != want {
+					t.Errorf("FindSubmatchAt(%d) = %v, want match=%t", at, got, want)
+				}
+			}
+		})
 	}
-	info2 := DetectAnchoredLiteral(re2)
-	t.Logf("DetectAnchoredLiteral(^.*\\d+suffix$) = %v", info2)
 }
-
-// --- Test 113: MatchAnchoredLiteral prefix length check ---
-// Covers: anchored_literal.go line 305-307 (prefix check: len(input) < len(prefix))
 
 func TestMatchAnchoredLiteral_PrefixTooShort(t *testing.T) {
 	// Create an AnchoredLiteralInfo with a long prefix
@@ -299,5 +363,18 @@ func TestMatchAnchoredLiteral_PrefixTooShort(t *testing.T) {
 	}
 }
 
-// --- Test 114: strategy.go analyzeLiterals empty literal check ---
-// Covers: strategy.go analyzeLiterals line 1175 (empty literal bytes check)
+func TestAnchoredLiteralFallbackWindow(t *testing.T) {
+	// Keep the visited table small so the input exceeds the backtracker's
+	// capacity. The end of a search window must never satisfy the $ anchor.
+	const pattern = `^a.*[^x]+b$`
+	e, err := Compile(pattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.boundedBacktracker = nfa.NewBoundedBacktrackerSmall(e.pikevmNFA())
+	window := e.boundedBacktracker.MaxInputSize()
+	input := []byte("a界" + strings.Repeat("y", window-len("a界b")) + "bx")
+	if got, want := e.Count(input, -1), len(regexp.MustCompile(pattern).FindAllIndex(input, -1)); got != want {
+		t.Fatalf("Count = %d, stdlib = %d", got, want)
+	}
+}

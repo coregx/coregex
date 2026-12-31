@@ -7,8 +7,6 @@ package meta
 import (
 	"bytes"
 	"sync/atomic"
-
-	"github.com/coregx/coregex/simd"
 )
 
 // IsMatch returns true if the pattern matches anywhere in the haystack.
@@ -61,13 +59,7 @@ func (e *Engine) IsMatch(haystack []byte) bool {
 	}
 }
 
-// isMatchAnchoredLiteral uses O(1) specialized matching for ^prefix.*suffix$ patterns.
-// This is the fastest path for URL/path patterns like ^/.*[\w-]+\.php$.
-// Algorithm:
-//  1. O(1) length check
-//  2. O(k) prefix check
-//  3. O(k) suffix check
-//  4. O(m) charclass bridge verification (if required)
+// isMatchAnchoredLiteral checks the whole input using the precomputed literals.
 func (e *Engine) isMatchAnchoredLiteral(haystack []byte) bool {
 	return MatchAnchoredLiteral(haystack, e.anchoredLiteralInfo)
 }
@@ -214,22 +206,11 @@ func (e *Engine) isMatchBoundedBacktracker(haystack []byte) bool {
 	state := e.getSearchState()
 	defer e.putSearchState(state)
 
-	// V11-002 ASCII optimization: use ASCII NFA when input is ASCII-only.
-	// SIMD isASCII check runs at ~20-40 GB/s, adding minimal overhead (~3-4ns).
-	// For Issue #79 pattern ^/.*[\w-]+\.php, ASCII NFA has 14 states vs 39 states.
-	if e.asciiBoundedBacktracker != nil && simd.IsASCII(haystack) {
-		if !e.asciiBoundedBacktracker.CanHandle(len(haystack)) {
-			return e.skipPikeVM(state).IsMatch(haystack)
-		}
-		return e.asciiBoundedBacktracker.IsMatchWithState(haystack, state.backtracker)
-	}
-
-	if !e.boundedBacktracker.CanHandle(len(haystack)) {
-		// Input too large for bounded backtracker, fall back to PikeVM
+	bt := e.backtrackerForInput(haystack)
+	if !bt.CanHandle(len(haystack)) {
 		return e.skipPikeVM(state).IsMatch(haystack)
 	}
-
-	return e.boundedBacktracker.IsMatchWithState(haystack, state.backtracker)
+	return bt.IsMatchWithState(haystack, state.backtracker)
 }
 
 // isMatchCharClassSearcher checks for match using specialized char_class+ searcher.
