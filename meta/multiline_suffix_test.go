@@ -33,6 +33,38 @@ func TestMultilineReverseSuffix_FindAll(t *testing.T) {
 	}
 }
 
+func TestMultilineReverseSuffixAtLineStart(t *testing.T) {
+	input := []byte("/a.php/b.php\n/c.php/d.php")
+	for _, pattern := range []string{`(?m)^/.*\.php`, `(?m)^/.*[\w-]+\.php`} {
+		engine, err := Compile(pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireStrategy(t, engine, UseMultilineReverseSuffix)
+		locations := regexp.MustCompile(pattern).FindAllIndex(input, -1)
+		for at := 0; at <= len(input); at++ {
+			for len(locations) > 0 && locations[0][0] < at {
+				locations = locations[1:]
+			}
+			start, end, ok := engine.FindIndicesAt(input, at)
+			m := engine.FindAt(input, at)
+			if len(locations) == 0 {
+				if ok || m != nil {
+					t.Errorf("%q at %d: got a match past the last line start", pattern, at)
+				}
+				continue
+			}
+			want := locations[0]
+			if !ok || start != want[0] || end != want[1] {
+				t.Errorf("%q FindIndicesAt(%d) = %d, %d, %v, want %v", pattern, at, start, end, ok, want)
+			}
+			if m == nil || m.Start() != want[0] || m.End() != want[1] {
+				t.Errorf("%q FindAt(%d) = %v, want %v", pattern, at, m, want)
+			}
+		}
+	}
+}
+
 // -----------------------------------------------------------------------------
 // 12. Find() coverage for reverse strategies (75% -> higher)
 // -----------------------------------------------------------------------------
@@ -209,6 +241,10 @@ func TestIsSafeForMultilineReverseSuffix_Branches(t *testing.T) {
 	}{
 		// Multiline with wildcard + suffix - safe
 		{"multiline_suffix", `(?m)^.*\.php`, true},
+		{"dotall", `(?ms)^[a-z].*\.php`, false},
+		{"dotall_plus", `(?ms)^/a.+\.php`, false},
+		{"mixed_wildcards", `(?m)^/.*(?s:.+)[a-z]+\.php`, false},
+		{"newline_class", `(?m)^/.*[^x]+\.php`, false},
 		// Non-multiline - not safe
 		{"non_multiline", `.*\.php`, false},
 		// Multiline without wildcard - not safe

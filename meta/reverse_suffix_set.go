@@ -134,7 +134,7 @@ func NewReverseSuffixSetSearcher(
 // from a forward search, as in ReverseSuffixSearcher.
 func (s *ReverseSuffixSetSearcher) forwardEnd(haystack []byte, start int) (int, int, bool) {
 	fwdCache := s.fwdCachePool.Get().(*lazy.DFACache)
-	end := s.forwardDFA.SearchAt(fwdCache, haystack, start)
+	end := s.forwardDFA.SearchAtAnchored(fwdCache, haystack, start)
 	s.fwdCachePool.Put(fwdCache)
 	if end >= 0 {
 		return start, end, true

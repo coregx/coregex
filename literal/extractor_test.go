@@ -250,6 +250,28 @@ func TestExtractSuffixesConcat(t *testing.T) {
 	checkLiterals(t, seq, expected)
 }
 
+func TestExtractSuffixesFoldCase(t *testing.T) {
+	for _, tt := range []struct {
+		pattern string
+		want    []string
+	}{
+		{`.+(?i:foo)(?:bar)`, []string{"bar"}},
+		{`.+(?i:a)(?:txt|log)`, []string{"txt", "log"}},
+		{`.+\.((?i:foo)bar)`, []string{"bar"}},
+		{`(?i:abcdefghij)`, nil},
+	} {
+		t.Run(tt.pattern, func(t *testing.T) {
+			seq := extractSuffixes(t, tt.pattern)
+			checkLiterals(t, seq, tt.want)
+			for i := 0; i < seq.Len(); i++ {
+				if seq.Get(i).Complete {
+					t.Errorf("suffix %q should be incomplete", seq.Get(i).Bytes)
+				}
+			}
+		})
+	}
+}
+
 // TestExtractInner tests inner literal extraction
 func TestExtractInner(t *testing.T) {
 	tests := []struct {

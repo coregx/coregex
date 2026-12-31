@@ -273,7 +273,12 @@ func TestIsSafeForReverseSuffix(t *testing.T) {
 		{`foo|bar`, false}, // simple alternation
 		// Note: isSafeForReverseSuffix does NOT check word boundaries
 		// (that's done by hasWordBoundary in selectReverseStrategy)
-		{`.*\btest\b`, true},
+		{`.*\btest\b`, false},
+		{`.*test\B`, false},
+		{`(?m)[a-z]+\.txt$`, false},
+		{`(?m)(?:^a){1,2}\.txt`, false},
+		{`(?:\Aa){1,2}\.txt`, false},
+		{`.*(foo|bar\z)`, false},
 	}
 
 	for _, tt := range tests {
@@ -288,6 +293,40 @@ func TestIsSafeForReverseSuffix(t *testing.T) {
 				t.Errorf("isSafeForReverseSuffix(%q) = %v, want %v", tt.pattern, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestReverseSuffixLiteralShortcuts(t *testing.T) {
+	long := strings.Repeat("x", 65)
+	for _, tt := range []struct {
+		pattern string
+		want    bool
+	}{
+		{`(.*)\.txt`, true},
+		{`.*\.(txt|log|md)`, true},
+		{`(?m)^/.*\.php`, true},
+		{`.*?\.txt`, false},
+		{`.*?\.(txt|log)`, false},
+		{`.*[0-9]+\.(txt|log)`, false},
+		{`.*(?:food|good)`, false},
+		{`.*\nfoo`, false},
+		{`.*(?i:foo)bar`, false},
+		{`.*` + long, false},
+		{`(?m)^` + long + `.*\.php`, false},
+		{`(?m)^/.*` + long, false},
+		{`(?m)^/.*[\w-]+\.php`, false},
+		{`(?m)^/.*\.php$`, false},
+	} {
+		engine, err := Compile(tt.pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fast := engine.reverseSuffixSearcher != nil && engine.reverseSuffixSearcher.matchStartZero ||
+			engine.reverseSuffixSetSearcher != nil && engine.reverseSuffixSetSearcher.matchStartZero ||
+			engine.multilineReverseSuffixSearcher != nil && len(engine.multilineReverseSuffixSearcher.prefixBytes) > 0
+		if fast != tt.want {
+			t.Errorf("%q (%v): literal shortcut = %v, want %v", tt.pattern, engine.Strategy(), fast, tt.want)
+		}
 	}
 }
 
