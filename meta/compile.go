@@ -476,16 +476,15 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 
 	pf, strategy = adjustForAnchors(pf, strategy, re)
 
-	// PikeVMs run on the rune NFA when available: sparse dispatch replaces
-	// ~9 split states with a single sparse state, giving O(1) byte dispatch
-	// per '.'. Search-time PikeVMs are owned by the per-goroutine SearchState
-	// (see Engine.skipPikeVM); this one is only used below, at compile time.
+	// PikeVMs and BoundedBacktrackers run on the rune NFA when available:
+	// sparse dispatch replaces ~9 split states with a single sparse state,
+	// giving O(1) byte dispatch per '.'. Search-time PikeVMs are created
+	// lazily inside per-goroutine SearchState instances.
 	// NOTE: hasMultilineLineAnchor and hasAnchorAssertions are defined in strategy.go
 	pikevmNFA := nfaEngine
 	if runeNFAEngine != nil {
 		pikevmNFA = runeNFAEngine
 	}
-	pikevm := nfa.NewPikeVM(pikevmNFA)
 
 	// Build OnePass DFA for anchored patterns with captures (optional optimization)
 	onePassRes := buildOnePassDFA(re, nfaEngine, config)
@@ -500,7 +499,6 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 	strategy = charClassResult.finalStrategy
 
 	// Debug: log engines built
-	debugEngine("PikeVM", true, "")
 	debugEngine("OnePass DFA", onePassRes != nil, "not worth it or not anchored")
 	debugEngine("lazy DFA", engines.dfa != nil, "strategy does not need DFA")
 	debugEngine("reverse DFA", engines.reverseDFA != nil, "")
@@ -514,10 +512,10 @@ func CompileRegexp(re *syntax.Regexp, config Config) (*Engine, error) {
 	// Debug: log prefilter selection
 	debugPrefilter(pf)
 
-	// Check if pattern can match empty string.
+	// Check if pattern can match empty string without allocating a PikeVM.
 	// If true, BoundedBacktracker cannot be used for Find operations
 	// because its greedy semantics give wrong results for patterns like (?:|a)*
-	canMatchEmpty := pikevm.IsMatch(nil)
+	canMatchEmpty := pikevmNFA.MatchesEmpty()
 
 	// Check if Phase 3 (SearchAtAnchored) is needed in bidirectional DFA search.
 	// Phase 3 re-scans from confirmed start with greedy semantics. Only needed when

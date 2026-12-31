@@ -713,3 +713,64 @@ func TestEngineLargeInput(t *testing.T) {
 		t.Errorf("Find() = %q, want %q", m.String(), "42")
 	}
 }
+
+// TestEngineCanMatchEmpty verifies that compile-time empty-match detection
+// agrees with PikeVM.IsMatch(nil) without allocating a compile-time PikeVM.
+func TestEngineCanMatchEmpty(t *testing.T) {
+	tests := []struct {
+		pattern string
+		want    bool
+	}{
+		{"", true},
+		{"a*", true},
+		{"a+", false},
+		{"(?:|a)*", true},
+		{"^$", true},
+		{`\b`, false},
+		{`\B`, true},
+		{".*", true},
+		{".+", false},
+		{"(a?)", true},
+		{`^(fast|safe)[a-z0-9_-]{3,32}$`, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.pattern, func(t *testing.T) {
+			engine, err := Compile(tt.pattern)
+			if err != nil {
+				t.Fatalf("Compile(%q) error: %v", tt.pattern, err)
+			}
+			if engine.canMatchEmpty != tt.want {
+				t.Errorf("Compile(%q).canMatchEmpty = %v, want %v", tt.pattern, engine.canMatchEmpty, tt.want)
+			}
+		})
+	}
+}
+
+// BenchmarkCompile_Issue164 benchmarks pattern compilation allocations for
+// Issue #164 (eliminating wasted compile-time PikeVM allocation).
+func BenchmarkCompile_Issue164(b *testing.B) {
+	patterns := []struct {
+		name    string
+		pattern string
+	}{
+		{"issue164_anchored_alt", `^(fast|safe)[a-z0-9_-]{3,32}$`},
+		{"no_dfa_charclass", `[a-z]+`},
+		{"dot_heavy", `^/.*[\w-]+\.php$`},
+	}
+
+	for _, tt := range patterns {
+		b.Run(tt.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				eng, err := Compile(tt.pattern)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if eng == nil {
+					b.Fatal("nil engine")
+				}
+			}
+		})
+	}
+}
