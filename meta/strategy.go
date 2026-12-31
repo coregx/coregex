@@ -10,9 +10,8 @@ import (
 	"github.com/coregx/coregex/prefilter"
 )
 
-// ErrUnsafeReverseLook is returned when a pattern's NFA contains a look
-// assertion that reverse NFA construction erases (word boundaries or the
-// invalid-UTF-8 guard) and the strategy cannot preserve its semantics.
+// ErrUnsafeReverseLook is returned when a reverse strategy cannot guarantee
+// the context required by a word boundary or invalid-UTF-8 assertion.
 var ErrUnsafeReverseLook = errors.New("reverse strategy cannot preserve look assertion")
 
 // lookSafetyInfo summarizes a regexp subtree for the LookInvalidUTF8 reverse
@@ -809,41 +808,29 @@ func shouldUseDigitPrefilter(re *syntax.Regexp, nfaSize int, config Config) bool
 	return isDigitLeadPattern(re)
 }
 
-// isDigitRunSkipSafe returns true if the pattern's leading digit class has a
-// greedy unbounded quantifier (\d+, \d*, \d{N,}). When true, on DFA failure
-// within a digit run, all other starting positions in the same run will also
-// fail — the greedy quantifier consumes to the same end-of-run regardless of
-// starting position, so the DFA reaches the same state at the same byte.
+// isDigitRunSkipSafe permits skipping a run after a failed anchored search
+// only for a greedy, unbounded prefix over the full ASCII digit class.
+// Any match starting later in the run could absorb the intervening digits
+// into that prefix and match from here, even for a minimum greater than one.
 func isDigitRunSkipSafe(re *syntax.Regexp) bool {
-	if re == nil {
+	if re == nil || len(re.Sub) == 0 {
 		return false
 	}
 	switch re.Op {
-	case syntax.OpConcat:
-		if len(re.Sub) == 0 {
-			return false
-		}
-		return isDigitRunSkipSafe(re.Sub[0])
-	case syntax.OpCapture:
-		if len(re.Sub) == 0 {
-			return false
-		}
+	case syntax.OpConcat, syntax.OpCapture:
 		return isDigitRunSkipSafe(re.Sub[0])
 	case syntax.OpPlus, syntax.OpStar:
-		// + or * on a digit class: greedy unbounded → safe to skip
-		if len(re.Sub) == 1 && re.Sub[0].Op == syntax.OpCharClass {
-			return isDigitOnlyClass(re.Sub[0].Rune)
-		}
-		return false
 	case syntax.OpRepeat:
-		// {N,} with no upper bound (Max == -1): greedy unbounded → safe
-		if re.Max == -1 && len(re.Sub) == 1 && re.Sub[0].Op == syntax.OpCharClass {
-			return isDigitOnlyClass(re.Sub[0].Rune)
+		if re.Max != -1 {
+			return false
 		}
-		return false
 	default:
 		return false
 	}
+
+	sub := re.Sub[0]
+	return re.Flags&syntax.NonGreedy == 0 && sub.Op == syntax.OpCharClass &&
+		len(sub.Rune) == 2 && sub.Rune[0] == '0' && sub.Rune[1] == '9'
 }
 
 // isSafeForReverseSuffix checks if a pattern is safe for UseReverseSuffix strategy.
@@ -1288,11 +1275,11 @@ func selectReverseStrategy(n *nfa.NFA, re *syntax.Regexp, literals *literal.Seq,
 		return 0
 	}
 
-	// Word boundary assertions (\b, \B) don't work correctly with reverse DFA search.
+	// Keep boundary-sensitive patterns on the full forward input.
 	if hasWordBoundary(re) {
 		return 0
 	}
-	// LookInvalidUTF8 is also erased by reverse NFA construction; ReverseSuffix
+	// Reverse NFA construction erases LookInvalidUTF8. ReverseSuffix
 	// may use byte-complete class repetitions bounded by rune-boundary
 	// delimiters, while ReverseInner keeps the strict prefix check below.
 	unsafeInvalid := hasUnsafeLookInvalidUTF8AllowCoveringClass(re)
@@ -1697,9 +1684,8 @@ func SelectStrategy(n *nfa.NFA, re *syntax.Regexp, literals *literal.Seq, config
 	// Note: We must avoid UseReverseAnchored for patterns that contain any start
 	// anchor (^ or \A), even in alternations like `^a?$|^b?$`. The reverse DFA
 	// cannot properly handle start anchors and would produce false positives.
-	// The same goes for word boundaries (\b, \B) and the invalid-UTF-8 guard,
-	// which the reverse NFA drops: `word\B$` would match "word" and `.$` would
-	// match a continuation byte inside a valid rune.
+	// Keep word boundaries on the full forward input as well. The reverse
+	// NFA drops the invalid-UTF-8 guard, so it can split a valid rune.
 	isStartAnchored := n.IsAlwaysAnchored()
 	isEndAnchored := re != nil && nfa.IsPatternEndAnchored(re)
 	hasStartAnchor := re != nil && nfa.IsPatternStartAnchored(re)

@@ -95,7 +95,7 @@ func (e *Engine) findAtZero(haystack []byte) *Match {
 	case UseTeddy:
 		return e.findTeddy(haystack)
 	case UseDigitPrefilter:
-		return e.findDigitPrefilter(haystack)
+		return e.findDigitPrefilterAt(haystack, 0)
 	case UseAhoCorasick:
 		return e.findAhoCorasick(haystack)
 	case UseAnchoredLiteral:
@@ -639,107 +639,13 @@ func (e *Engine) findTeddyAt(haystack []byte, at int) *Match {
 	return e.findNFAAt(haystack, pos)
 }
 
-// findDigitPrefilter searches using SIMD digit scanning + DFA verification.
-// Used for simple digit-lead patterns where literal extraction fails
-// but all alternation branches must start with a digit.
-//
-// Note: Complex digit-lead patterns (like IP addresses with 74 NFA states) are
-// handled by UseBoth/UseDFA strategies instead. See digitPrefilterMaxNFAStates.
-//
-// Algorithm:
-//  1. Use SIMD to find next digit position in haystack
-//  2. Verify match at digit position using lazy DFA + PikeVM
-//  3. If no match, continue from digit position + 1
-//
-// Performance:
-//   - Skips non-digit regions with SIMD (15-20x faster for sparse data)
-//   - Total: O(n) for scan + O(k*m) for k digit candidates
-func (e *Engine) findDigitPrefilter(haystack []byte) *Match {
-	if e.digitPrefilter == nil {
-		return e.findNFA(haystack)
-	}
-
-	atomic.AddUint64(&e.stats.PrefilterHits, 1)
-	pos := 0
-
-	// Acquire pooled state once for the entire loop
-	state := e.getSearchState()
-	defer e.putSearchState(state)
-
-	for pos < len(haystack) {
-		// Use SIMD to find next digit position
-		digitPos := e.digitPrefilter.Find(haystack, pos)
-		if digitPos < 0 {
-			return nil // No more digits, no match possible
-		}
-
-		// Verify match at digit position using DFA
-		if e.dfa != nil {
-			atomic.AddUint64(&e.stats.DFASearches, 1)
-			endPos := e.dfa.FindAt(state.dfaCache, haystack, digitPos)
-			if endPos != -1 {
-				// DFA found potential match - get exact bounds from NFA
-				start, end, found := state.pikevm.SearchAt(haystack, digitPos)
-				if found {
-					return NewMatch(start, end, haystack)
-				}
-			}
-		} else {
-			// No DFA - use PikeVM directly
-			atomic.AddUint64(&e.stats.NFASearches, 1)
-			start, end, found := state.pikevm.SearchAt(haystack, digitPos)
-			if found {
-				return NewMatch(start, end, haystack)
-			}
-		}
-
-		// No match at this digit position, continue searching
-		pos = digitPos + 1
-	}
-
-	return nil
-}
-
-// findDigitPrefilterAt searches using digit prefilter starting at position 'at'.
+// findDigitPrefilterAt wraps the same anchored verification used for indices.
 func (e *Engine) findDigitPrefilterAt(haystack []byte, at int) *Match {
-	if e.digitPrefilter == nil || at >= len(haystack) {
-		return e.findNFAAt(haystack, at)
+	start, end, found := e.findIndicesDigitPrefilterAt(haystack, at)
+	if !found {
+		return nil
 	}
-
-	atomic.AddUint64(&e.stats.PrefilterHits, 1)
-	pos := at
-
-	// Acquire pooled state once for the entire loop
-	state := e.getSearchState()
-	defer e.putSearchState(state)
-
-	for pos < len(haystack) {
-		digitPos := e.digitPrefilter.Find(haystack, pos)
-		if digitPos < 0 {
-			return nil
-		}
-
-		if e.dfa != nil {
-			atomic.AddUint64(&e.stats.DFASearches, 1)
-			endPos := e.dfa.FindAt(state.dfaCache, haystack, digitPos)
-			if endPos != -1 {
-				start, end, found := state.pikevm.SearchAt(haystack, digitPos)
-				if found {
-					return NewMatch(start, end, haystack)
-				}
-			}
-		} else {
-			atomic.AddUint64(&e.stats.NFASearches, 1)
-			start, end, found := state.pikevm.SearchAt(haystack, digitPos)
-			if found {
-				return NewMatch(start, end, haystack)
-			}
-		}
-
-		pos = digitPos + 1
-	}
-
-	return nil
+	return NewMatch(start, end, haystack)
 }
 
 // findAhoCorasick searches using Aho-Corasick automaton for large literal alternations.

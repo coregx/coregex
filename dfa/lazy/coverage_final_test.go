@@ -1,6 +1,7 @@
 package lazy
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/coregx/coregex/nfa"
@@ -436,10 +437,18 @@ func TestSearchAtAnchoredWordBoundary(t *testing.T) {
 	}
 }
 
-// TestIsCacheClearedNilError tests isCacheCleared with nil error.
-func TestIsCacheClearedNilError(t *testing.T) {
-	if isCacheCleared(nil) {
-		t.Error("expected false for nil error")
+func TestDeterminizeSignalsCacheClear(t *testing.T) {
+	d, err := CompilePatternWithConfig("abc", DefaultConfig().WithCacheCapacity(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := d.NewCache()
+	start := d.getStartState(c, nil, 0, true)
+	if _, err := d.determinize(c, start, 'a'); !errors.Is(err, errCacheCleared) {
+		t.Fatalf("determinize = %v, want cache clear", err)
+	}
+	if state := d.getStartState(c, nil, 0, true); state != nil {
+		t.Error("cache full, expected fallback instead of an unregistered start state")
 	}
 }
 

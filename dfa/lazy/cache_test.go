@@ -443,3 +443,47 @@ func TestCacheStateIDAssignment(t *testing.T) {
 		}
 	}
 }
+
+func TestFlatTransitionsAfterCacheReuse(t *testing.T) {
+	d, err := CompilePattern("abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		reset func(*DFACache)
+	}{
+		{"Clear", (*DFACache).Clear},
+		{"ClearKeepMemory", (*DFACache).ClearKeepMemory},
+		{"Reset", (*DFACache).Reset},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := d.NewCache()
+			if got := d.Find(c, []byte("xxabcd!")); got != 6 {
+				t.Fatalf("warmup end = %d, want 6", got)
+			}
+			oldCap := cap(c.flatTrans)
+			tc.reset(c)
+			if c.MemoryUsage() != 0 {
+				t.Errorf("after reset %d bytes still counted against capacity", c.MemoryUsage())
+			}
+			if tc.name != "Clear" && cap(c.flatTrans) != oldCap {
+				t.Error("lost transition table capacity")
+			}
+			// The old unanchored start row can be reused by an anchored
+			// start. Even its self-loops would now have the wrong meaning.
+			s := d.getStartState(c, nil, 0, true)
+			for class := range c.stride {
+				if got := c.FlatNext(s.ID(), class); got != InvalidState {
+					t.Errorf("reused class %d has stale transition %#x", class, got)
+				}
+			}
+			if got := d.SearchAtAnchored(c, []byte("xxabcd!"), 0); got != -1 {
+				t.Errorf("anchored search followed stale transitions to %d", got)
+			}
+			if got := d.Find(c, []byte("xxabcd!")); got != 6 {
+				t.Errorf("rebuilt search end = %d, want 6", got)
+			}
+		})
+	}
+}

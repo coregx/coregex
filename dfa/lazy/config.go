@@ -29,18 +29,10 @@ type Config struct {
 	// Deprecated: Use CacheCapacityBytes instead.
 	MaxStates uint32
 
-	// MaxCacheClears is the maximum number of times the DFA cache can be
-	// cleared and rebuilt during a single search before falling back to NFA.
-	//
-	// When the cache fills up during determinization, instead of immediately
-	// falling back to the NFA (PikeVM), the DFA clears the cache, re-creates
-	// the start state, and continues searching from the current position.
-	// This is much faster than NFA fallback for large inputs with complex
-	// patterns that generate many DFA states.
-	//
-	// After MaxCacheClears clears, the DFA gives up and falls back to NFA
-	// permanently. This prevents pathological cases where the cache thrashes
-	// endlessly (clearing and refilling every few bytes).
+	// MaxCacheClears limits how often a full cache can be rebuilt. All
+	// outstanding state IDs become invalid on a clear, so the current
+	// search falls back to PikeVM from the original offset. Subsequent
+	// searches can use the rebuilt cache.
 	//
 	// Default: 5
 	// Set to 0 to disable cache clearing (always fall back to NFA on full cache).

@@ -256,19 +256,18 @@ type State struct {
 	// At start of input, this is false (no previous byte = non-word).
 	isFromWord bool
 
-	// matchAtWordBoundary is pre-computed during determinize:
-	// true if resolving \b assertions in this state's NFA states (when word
-	// boundary IS satisfied) would produce a match. This eliminates the
-	// expensive per-byte checkWordBoundaryMatch (30% CPU on \b patterns).
-	matchAtWordBoundary bool
-
-	// matchAtNonWordBoundary is the same but for when word boundary is NOT satisfied.
-	matchAtNonWordBoundary bool
+	// A pending boundary may hide a start assertion, as in \b^foo.
+	// Keep the start-of-line/text context until lookahead is known.
+	lookBehind LookSet
 
 	// validatorState tracks the UTF-8 validator position for LookInvalidUTF8.
 	// 0 = at codepoint boundary (initial/S0), 1-8 = inside multi-byte sequence.
 	// Only used when DFA has hasInvalidUTF8Look. Phase 3 of #179.
 	validatorState uint8
+
+	// accelChecked is true if acceleration detection has been attempted.
+	// This prevents repeated detection attempts on non-accelerable states.
+	accelChecked bool
 
 	// nfaStates is the set of NFA states this DFA state represents.
 	// This is used during determinization to compute transitions.
@@ -281,10 +280,6 @@ type State struct {
 	// This allows using memchr/memchr2/memchr3 to skip ahead in the input.
 	// nil means the state is not accelerable.
 	accelBytes []byte
-
-	// accelChecked is true if acceleration detection has been attempted.
-	// This prevents repeated detection attempts on non-accelerable states.
-	accelChecked bool
 }
 
 // NewState creates a new DFA state with the given ID and NFA state set.
@@ -341,21 +336,6 @@ func (s *State) IsMatch() bool {
 // Used for word boundary (\b, \B) assertion evaluation.
 func (s *State) IsFromWord() bool {
 	return s.isFromWord
-}
-
-// checkWordBoundaryFast checks if consuming byte b would produce a match
-// via word boundary resolution. Uses pre-computed flags — O(1), no allocation.
-// Replaces the expensive checkWordBoundaryMatch (30% CPU) which created Builder
-// and resolved word boundaries per byte.
-func (s *State) checkWordBoundaryFast(b byte) bool {
-	if s.isMatch {
-		return false // Already a match — let normal processing handle it
-	}
-	isBoundary := s.isFromWord != isWordByte(b)
-	if isBoundary {
-		return s.matchAtWordBoundary
-	}
-	return s.matchAtNonWordBoundary
 }
 
 // NFAStates returns the NFA states represented by this DFA state
@@ -419,9 +399,8 @@ func (s *State) MarkAccelChecked() {
 
 // StateKey uniquely identifies a DFA state based on its NFA state set and word context.
 //
-// Two DFA states are equivalent if they represent the same set of NFA states
-// AND have the same isFromWord value. This is critical for word boundary handling:
-// states entered via word bytes vs non-word bytes are DIFFERENT states!
+// Internally the DFA also distinguishes priority order, pending assertions,
+// the delayed match tag and UTF-8 validator state.
 //
 // We use a hash-based key for fast lookups in the cache.
 type StateKey uint64
@@ -455,7 +434,17 @@ func ComputeStateKeyWithWordAndMatch(nfaStates []nfa.StateID, isFromWord bool, i
 // different validator state are DIFFERENT DFA states — the validator determines
 // which byte transitions are valid (multi-byte continuation vs U+FFFD fallback).
 func ComputeStateKeyFull(nfaStates []nfa.StateID, isFromWord bool, isMatch bool, validatorState uint8) StateKey {
-	if len(nfaStates) == 0 {
+	// Public set keys are independent of insertion order.
+	sorted := append([]nfa.StateID(nil), nfaStates...)
+	sortStateIDs(sorted)
+	return orderedStateKey(sorted, isFromWord, isMatch, validatorState, LookNone)
+}
+
+// orderedStateKey preserves the priority of NFA threads in a DFA state.
+// The same IDs in a different order can put a continuation on the other
+// side of Match and therefore change which transitions are allowed.
+func orderedStateKey(states []nfa.StateID, isFromWord, isMatch bool, validatorState uint8, lookBehind LookSet) StateKey {
+	if len(states) == 0 {
 		var key StateKey
 		if isFromWord {
 			key |= 1
@@ -467,14 +456,10 @@ func ComputeStateKeyFull(nfaStates []nfa.StateID, isFromWord bool, isMatch bool,
 		return key
 	}
 
-	sorted := make([]nfa.StateID, len(nfaStates))
-	copy(sorted, nfaStates)
-	sortStateIDs(sorted)
-
 	h := fnv.New64a()
 
 	// Include flags + validator state FIRST to distinguish states
-	var flags byte
+	flags := byte(lookBehind) << 2
 	if isFromWord {
 		flags |= 1
 	}
@@ -483,7 +468,7 @@ func ComputeStateKeyFull(nfaStates []nfa.StateID, isFromWord bool, isMatch bool,
 	}
 	_, _ = h.Write([]byte{flags, validatorState})
 
-	for _, sid := range sorted {
+	for _, sid := range states {
 		_, _ = h.Write([]byte{
 			byte(sid),
 			byte(sid >> 8),

@@ -2,6 +2,7 @@ package meta
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -454,5 +455,84 @@ func TestDigitPrefilterAdaptiveSwitchingStats(t *testing.T) {
 	// PrefilterHits should be > 0 (prefilter was used initially)
 	if stats.PrefilterHits == 0 {
 		t.Error("Expected PrefilterHits > 0")
+	}
+}
+
+func TestDigitPrefilterSearchModes(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, input string
+		first, longest [2]int
+	}{
+		{`12|123`, "123", [2]int{0, 2}, [2]int{0, 3}},
+		{`1|12|123`, "123", [2]int{0, 1}, [2]int{0, 3}},
+		{`[0-9]|[0-9][0-9]`, "12", [2]int{0, 1}, [2]int{0, 2}},
+		{`[1-9]+:[0-9]+`, "01:23", [2]int{1, 5}, [2]int{1, 5}},
+		{`\d+\b\s+\d+`, "12 345", [2]int{0, 6}, [2]int{0, 6}},
+	} {
+		t.Run(tc.pattern, func(t *testing.T) {
+			e, err := Compile(tc.pattern)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e.Strategy() != UseDigitPrefilter {
+				t.Fatalf("expected digit prefilter, got %v", e.Strategy())
+			}
+			for _, longest := range []bool{false, true, false} {
+				e.SetLongest(longest)
+				want := tc.first
+				if longest {
+					want = tc.longest
+				}
+				checkDigitPrefilterSearch(t, e, tc.input, want)
+			}
+		})
+	}
+}
+
+func checkDigitPrefilterSearch(t *testing.T, e *Engine, input string, want [2]int) {
+	t.Helper()
+	h := []byte(input + " " + input)
+	if m := e.Find(h); m == nil || m.Start() != want[0] || m.End() != want[1] {
+		t.Errorf("longest=%v Find = %v, want %v", e.longest, m, want)
+	}
+	at := len(input) + 1
+	start, end := at+want[0], at+want[1]
+	if m := e.FindAt(h, at); m == nil || m.Start() != start || m.End() != end {
+		t.Errorf("longest=%v FindAt = %v, want [%d %d]", e.longest, m, start, end)
+	}
+	if s, f, ok := e.FindIndicesAt(h, at); !ok || s != start || f != end {
+		t.Errorf("longest=%v FindIndicesAt = (%d,%d,%v), want [%d %d]", e.longest, s, f, ok, start, end)
+	}
+}
+
+func TestDigitPrefilterDenseSubsetRun(t *testing.T) {
+	e, err := Compile(`[1-9]+:[0-9]+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each start in the first run can consume its entire remaining suffix.
+	// The zero prevents a match until the last two nonzero digits.
+	h := []byte(strings.Repeat("1", 4096) + "012:34")
+	start, end, ok := e.FindIndices(h)
+	if !ok || start != len(h)-5 || end != len(h) {
+		t.Fatalf("FindIndices = (%d, %d, %v), want final 12:34", start, end, ok)
+	}
+	if stats := e.Stats(); stats.PrefilterAbandoned != 1 || stats.DFASearches >= 4096 {
+		t.Errorf("expected bounded retries on a dense digit run, got %+v", stats)
+	}
+}
+
+func BenchmarkDigitPrefilterBoundaryIndices(b *testing.B) {
+	e, err := Compile(`\d+\b\s+\d+`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	h := []byte("abc 1234 56789")
+	if start, end, ok := e.FindIndices(h); !ok || start != 4 || end != len(h) {
+		b.Fatalf("FindIndices = (%d, %d, %v)", start, end, ok)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		e.FindIndices(h)
 	}
 }
