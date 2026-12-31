@@ -1428,12 +1428,16 @@ func (p *PikeVM) addThread(t thread, haystack []byte, pos int) {
 		// For alternation: left=first alt, right=second alt → first alt explored first
 		left, right := state.Split()
 
-		if left != InvalidState {
+		// Clone captures for right branch BEFORE exploring left so COW
+		// sees refs > 1 and does not leak left-branch mutations into right.
+		if left != InvalidState && right != InvalidState {
+			rightCaps := t.captures.clone()
 			p.addThread(thread{state: left, startPos: t.startPos, captures: t.captures}, haystack, pos)
-		}
-		if right != InvalidState {
-			// Clone captures for right branch to ensure COW works properly.
-			p.addThread(thread{state: right, startPos: t.startPos, captures: t.captures.clone()}, haystack, pos)
+			p.addThread(thread{state: right, startPos: t.startPos, captures: rightCaps}, haystack, pos)
+		} else if left != InvalidState {
+			p.addThread(thread{state: left, startPos: t.startPos, captures: t.captures}, haystack, pos)
+		} else if right != InvalidState {
+			p.addThread(thread{state: right, startPos: t.startPos, captures: t.captures}, haystack, pos)
 		}
 
 	case StateCapture:
@@ -1531,11 +1535,14 @@ func (p *PikeVM) addThreadToNext(t thread, haystack []byte, pos int) {
 	case StateSplit:
 		left, right := state.Split()
 
-		if left != InvalidState {
+		if left != InvalidState && right != InvalidState {
+			rightCaps := t.captures.clone()
 			p.addThreadToNext(thread{state: left, startPos: t.startPos, captures: t.captures}, haystack, pos)
-		}
-		if right != InvalidState {
-			p.addThreadToNext(thread{state: right, startPos: t.startPos, captures: t.captures.clone()}, haystack, pos)
+			p.addThreadToNext(thread{state: right, startPos: t.startPos, captures: rightCaps}, haystack, pos)
+		} else if left != InvalidState {
+			p.addThreadToNext(thread{state: left, startPos: t.startPos, captures: t.captures}, haystack, pos)
+		} else if right != InvalidState {
+			p.addThreadToNext(thread{state: right, startPos: t.startPos, captures: t.captures}, haystack, pos)
 		}
 		return
 

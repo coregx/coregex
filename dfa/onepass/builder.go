@@ -340,6 +340,9 @@ func (b *Builder) buildTransitions(tableIdx int, closure []closureEntry) error {
 		}
 	}
 
+	// Snapshot FFFD targets before recursive buildState calls overwrite b.fffdTargets.
+	fffdTargets := append([]closureEntry(nil), b.fffdTargets...)
+
 	// Build DFA transitions from byte transitions
 	for class, info := range byteTransitions {
 		nextDFA, err := b.buildState(info.targetNFA)
@@ -360,7 +363,7 @@ func (b *Builder) buildTransitions(tableIdx int, closure []closureEntry) error {
 	// with conditional transitions. These are checked at runtime via
 	// isInvalidUTF8Position — the assertion is deterministic so one-pass
 	// property is preserved.
-	for _, entry := range b.fffdTargets {
+	for _, entry := range fffdTargets {
 		fffdState := b.nfa.State(entry.nfaID)
 		if fffdState == nil {
 			continue
